@@ -2,6 +2,7 @@ package io.github.typekmt.spinlog.ui.components
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -490,7 +491,8 @@ fun RankingRowCard(
     item: RankedItem,
     maxMetricValue: Long,
     sortMetric: RankingSortMetric,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onClick: (() -> Unit)? = null
 ) {
     val metricValue = when (sortMetric) {
         RankingSortMetric.BY_TIME -> item.totalMsPlayed
@@ -515,8 +517,13 @@ fun RankingRowCard(
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
 
+    val cardModifier = if (onClick != null) {
+        modifier.fillMaxWidth().clickable(onClick = onClick)
+    } else {
+        modifier.fillMaxWidth()
+    }
     Card(
-        modifier = modifier.fillMaxWidth(),
+        modifier = cardModifier,
         shape = MaterialTheme.shapes.medium,
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainer
