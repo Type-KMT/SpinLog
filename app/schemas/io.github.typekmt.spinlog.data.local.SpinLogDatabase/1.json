@@ -1,0 +1,244 @@
+{
+  "formatVersion": 1,
+  "database": {
+    "version": 1,
+    "identityHash": "3459989763ee1f2ba401868124ed81a8",
+    "entities": [
+      {
+        "tableName": "playback_records",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`recordHash` TEXT NOT NULL, `playedAtEpochMs` INTEGER NOT NULL, `msPlayed` INTEGER NOT NULL, `mediaType` TEXT NOT NULL, `trackName` TEXT, `artistName` TEXT, `albumName` TEXT, `spotifyTrackUri` TEXT, `episodeName` TEXT, `showName` TEXT, `spotifyEpisodeUri` TEXT, `audiobookTitle` TEXT, `audiobookChapterTitle` TEXT, `audiobookUri` TEXT, `platformRaw` TEXT NOT NULL, `deviceFamily` TEXT NOT NULL, `connCountry` TEXT, `reasonStart` TEXT, `reasonEnd` TEXT, `shuffle` INTEGER, `skipped` INTEGER, `offline` INTEGER, `incognitoMode` INTEGER, PRIMARY KEY(`recordHash`))",
+        "fields": [
+          {
+            "fieldPath": "recordHash",
+            "columnName": "recordHash",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "playedAtEpochMs",
+            "columnName": "playedAtEpochMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "msPlayed",
+            "columnName": "msPlayed",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "mediaType",
+            "columnName": "mediaType",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "trackName",
+            "columnName": "trackName",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "artistName",
+            "columnName": "artistName",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "albumName",
+            "columnName": "albumName",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "spotifyTrackUri",
+            "columnName": "spotifyTrackUri",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "episodeName",
+            "columnName": "episodeName",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "showName",
+            "columnName": "showName",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "spotifyEpisodeUri",
+            "columnName": "spotifyEpisodeUri",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "audiobookTitle",
+            "columnName": "audiobookTitle",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "audiobookChapterTitle",
+            "columnName": "audiobookChapterTitle",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "audiobookUri",
+            "columnName": "audiobookUri",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "platformRaw",
+            "columnName": "platformRaw",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "deviceFamily",
+            "columnName": "deviceFamily",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "connCountry",
+            "columnName": "connCountry",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "reasonStart",
+            "columnName": "reasonStart",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "reasonEnd",
+            "columnName": "reasonEnd",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "shuffle",
+            "columnName": "shuffle",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "skipped",
+            "columnName": "skipped",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "offline",
+            "columnName": "offline",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "incognitoMode",
+            "columnName": "incognitoMode",
+            "affinity": "INTEGER"
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "recordHash"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_playback_records_playedAtEpochMs",
+            "unique": false,
+            "columnNames": [
+              "playedAtEpochMs"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_playback_records_playedAtEpochMs` ON `${TABLE_NAME}` (`playedAtEpochMs`)"
+          },
+          {
+            "name": "index_playback_records_mediaType",
+            "unique": false,
+            "columnNames": [
+              "mediaType"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_playback_records_mediaType` ON `${TABLE_NAME}` (`mediaType`)"
+          },
+          {
+            "name": "index_playback_records_artistName",
+            "unique": false,
+            "columnNames": [
+              "artistName"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_playback_records_artistName` ON `${TABLE_NAME}` (`artistName`)"
+          },
+          {
+            "name": "index_playback_records_spotifyTrackUri",
+            "unique": false,
+            "columnNames": [
+              "spotifyTrackUri"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_playback_records_spotifyTrackUri` ON `${TABLE_NAME}` (`spotifyTrackUri`)"
+          }
+        ]
+      },
+      {
+        "tableName": "import_batches",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `importedAtEpochMs` INTEGER NOT NULL, `sourceDisplayName` TEXT NOT NULL, `filesProcessed` INTEGER NOT NULL, `validRecordCount` INTEGER NOT NULL, `insertedCount` INTEGER NOT NULL, `duplicateSkippedCount` INTEGER NOT NULL, `invalidRecordCount` INTEGER NOT NULL)",
+        "fields": [
+          {
+            "fieldPath": "id",
+            "columnName": "id",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "importedAtEpochMs",
+            "columnName": "importedAtEpochMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "sourceDisplayName",
+            "columnName": "sourceDisplayName",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "filesProcessed",
+            "columnName": "filesProcessed",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "validRecordCount",
+            "columnName": "validRecordCount",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "insertedCount",
+            "columnName": "insertedCount",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "duplicateSkippedCount",
+            "columnName": "duplicateSkippedCount",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "invalidRecordCount",
+            "columnName": "invalidRecordCount",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": true,
+          "columnNames": [
+            "id"
+          ]
+        }
+      }
+    ],
+    "setupQueries": [
+      "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '3459989763ee1f2ba401868124ed81a8')"
+    ]
+  }
+}

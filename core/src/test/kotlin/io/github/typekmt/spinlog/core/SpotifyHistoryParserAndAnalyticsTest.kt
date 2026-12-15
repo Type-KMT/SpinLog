@@ -5,14 +5,21 @@ import io.github.typekmt.spinlog.core.model.AnalyticsFilter
 import io.github.typekmt.spinlog.core.model.DeviceFamily
 import io.github.typekmt.spinlog.core.model.MediaType
 import io.github.typekmt.spinlog.core.model.NormalizedPlaybackRecord
+import io.github.typekmt.spinlog.core.parser.ImportErrorCode
+import io.github.typekmt.spinlog.core.parser.ImportException
+import io.github.typekmt.spinlog.core.parser.RecordHasher
 import io.github.typekmt.spinlog.core.parser.SpotifyHistoryParser
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
+import java.time.Instant
 import java.time.ZoneOffset
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
@@ -34,7 +41,7 @@ class SpotifyHistoryParserAndAnalyticsTest {
     }
 
     @Test
-    fun parseZip_readsAudioAndVideo_ignoresPdf_andDiscardsIpAddr() {
+    fun parseZip_readsAudioAndVideo_ignoresPdf_andDiscardsPersonalIdentifiers() = runTest {
         val audioJson = """
             [
               {
@@ -43,13 +50,12 @@ class SpotifyHistoryParserAndAnalyticsTest {
                 "ms_played": 210000,
                 "conn_country": "JP",
                 "ip_addr": "203.0.113.42",
+                "username": "synthetic_user_01",
+                "user_agent_decrypted": "FakeUA/1.0",
                 "master_metadata_track_name": "Starlight Drive",
                 "master_metadata_album_artist_name": "Neon Pulse",
                 "master_metadata_album_album_name": "Midnight Tape",
                 "spotify_track_uri": "spotify:track:fake001",
-                "episode_name": null,
-                "episode_show_name": null,
-                "spotify_episode_uri": null,
                 "reason_start": "playbtn",
                 "reason_end": "trackdone",
                 "shuffle": false,
@@ -119,13 +125,13 @@ class SpotifyHistoryParserAndAnalyticsTest {
         assertEquals(0, summary.invalidRecordCount)
         assertEquals(1, summary.skippedNonHistoryEntries)
 
-        // Verify IP addresses are nowhere in the normalized records
         val serialized = collected.joinToString("\n") { it.toString() }
         assertFalse(serialized.contains("203.0.113.42"))
         assertFalse(serialized.contains("2001:db8::1"))
         assertFalse(serialized.contains("192.0.2.99"))
+        assertFalse(serialized.contains("synthetic_user_01"))
+        assertFalse(serialized.contains("FakeUA/1.0"))
 
-        // Verify media types & normalized device families
         assertEquals(MediaType.TRACK, collected[0].mediaType)
         assertEquals(DeviceFamily.ANDROID, collected[0].deviceFamily)
         assertEquals(DeviceFamily.ANDROID, collected[1].deviceFamily)
@@ -136,68 +142,93 @@ class SpotifyHistoryParserAndAnalyticsTest {
     }
 
     @Test
-    fun reimportMerge_deduplicatesIdenticalRecords_andAddsNewRecords() {
-        val initialJson = """
+    fun recordHasher_preventsDelimiterAndNullEmptyCollisions_andNormalizesTimestamps() = runTest {
+        val epoch = Instant.parse("2026-01-01T00:00:00Z").toEpochMilli()
+
+        // Delimiter ambiguity check: ("A|B", "C") vs ("A", "B|C")
+        val h1 = RecordHasher.computeHash(epoch, 60_000L, MediaType.TRACK, null, "A|B", "C", null, "android")
+        val h2 = RecordHasher.computeHash(epoch, 60_000L, MediaType.TRACK, null, "A", "B|C", null, "android")
+        assertNotEquals(h1, h2)
+
+        // null vs empty string check
+        val hNull = RecordHasher.computeHash(epoch, 60_000L, MediaType.TRACK, null, "Artist", "Title", null, "android")
+        val hEmpty = RecordHasher.computeHash(epoch, 60_000L, MediaType.TRACK, null, "Artist", "Title", "", "android")
+        assertNotEquals(hNull, hEmpty)
+
+        // Equivalent ISO-8601 timestamp representations & different IPs must produce identical hash
+        val jsonVariants = """
             [
-              {
-                "ts": "2026-01-01T00:00:00Z",
-                "platform": "android",
-                "ms_played": 200000,
-                "master_metadata_track_name": "Dawn Echo",
-                "master_metadata_album_artist_name": "Aether",
-                "master_metadata_album_album_name": "First Light",
-                "spotify_track_uri": "spotify:track:dawn1"
-              }
+              {"ts": "2026-01-01T00:00:00Z", "ip_addr": "203.0.113.1", "platform": "android", "ms_played": 90000, "master_metadata_track_name": "Same", "master_metadata_album_artist_name": "Band", "spotify_track_uri": "spotify:track:same1"},
+              {"ts": "2026-01-01T00:00:00.000Z", "ip_addr": "198.51.100.2", "platform": "android", "ms_played": 90000, "master_metadata_track_name": "Same", "master_metadata_album_artist_name": "Band", "spotify_track_uri": "spotify:track:same1"},
+              {"ts": "2026-01-01T09:00:00+09:00", "ip_addr": "192.0.2.3", "platform": "android", "ms_played": 90000, "master_metadata_track_name": "Same", "master_metadata_album_artist_name": "Band", "spotify_track_uri": "spotify:track:same1"}
             ]
         """.trimIndent()
+        val parsed = mutableListOf<NormalizedPlaybackRecord>()
+        parser.parseJsonStream(ByteArrayInputStream(jsonVariants.toByteArray())) { parsed.addAll(it) }
+        assertEquals(3, parsed.size)
+        assertEquals(parsed[0].recordHash, parsed[1].recordHash)
+        assertEquals(parsed[1].recordHash, parsed[2].recordHash)
 
-        val updatedJson = """
-            [
-              {
-                "ts": "2026-01-01T00:00:00Z",
-                "platform": "android",
-                "ms_played": 200000,
-                "master_metadata_track_name": "Dawn Echo",
-                "master_metadata_album_artist_name": "Aether",
-                "master_metadata_album_album_name": "First Light",
-                "spotify_track_uri": "spotify:track:dawn1"
-              },
-              {
-                "ts": "2026-01-02T00:00:00Z",
-                "platform": "android",
-                "ms_played": 240000,
-                "master_metadata_track_name": "Second Horizon",
-                "master_metadata_album_artist_name": "Aether",
-                "master_metadata_album_album_name": "First Light",
-                "spotify_track_uri": "spotify:track:dawn2"
-              }
-            ]
-        """.trimIndent()
-
-        val dbMap = LinkedHashMap<String, NormalizedPlaybackRecord>()
-        parser.parseJsonStream(ByteArrayInputStream(initialJson.toByteArray())) { batch ->
-            batch.forEach { dbMap.putIfAbsent(it.recordHash, it) }
-        }
-        assertEquals(1, dbMap.size)
-
-        var duplicateSkips = 0
-        var newlyInserted = 0
-        parser.parseJsonStream(ByteArrayInputStream(updatedJson.toByteArray())) { batch ->
-            batch.forEach { rec ->
-                if (dbMap.putIfAbsent(rec.recordHash, rec) == null) {
-                    newlyInserted++
-                } else {
-                    duplicateSkips++
-                }
-            }
-        }
-        assertEquals(1, duplicateSkips)
-        assertEquals(1, newlyInserted)
-        assertEquals(2, dbMap.size)
+        // Filename independence: Audio vs Video filename with identical record hashes identically
+        val hAudio = RecordHasher.computeHash(epoch, 60_000L, MediaType.TRACK, "spotify:track:x", "A", "T", "Al", "android")
+        val hVideo = RecordHasher.computeHash(epoch, 60_000L, MediaType.VIDEO_TRACK, "spotify:track:x", "A", "T", "Al", "android")
+        assertEquals(hAudio, hVideo)
     }
 
     @Test
-    fun analytics_appliesDefault30sAndPodcastFilter_andSupportsToggles() {
+    fun parser_rejectsTrailingGarbage_corruptedZip_andEmptyHistoryZip() = runTest {
+        // Trailing garbage after root array
+        val trailingJson = """[{"ts":"2026-01-01T00:00:00Z","ms_played":40000,"master_metadata_track_name":"Ok"}] trailing"""
+        try {
+            parser.parseJsonStream(ByteArrayInputStream(trailingJson.toByteArray())) {}
+            fail("Expected ImportException for trailing garbage")
+        } catch (e: ImportException) {
+            assertEquals(ImportErrorCode.MALFORMED_JSON, e.code)
+        }
+
+        // Corrupted / non-ZIP bytes
+        try {
+            parser.parseZipStream(ByteArrayInputStream("not-a-valid-zip".toByteArray())) {}
+            fail("Expected ImportException for corrupted ZIP")
+        } catch (e: ImportException) {
+            assertEquals(ImportErrorCode.CORRUPTED_ZIP, e.code)
+        }
+
+        // Valid ZIP with no Spotify history JSON files
+        val emptyHistoryZip = buildSyntheticZip(
+            mapOf("ReadMeFirst.pdf" to "%PDF-1.4".toByteArray())
+        )
+        try {
+            parser.parseZipStream(ByteArrayInputStream(emptyHistoryZip)) {}
+            fail("Expected ImportException for ZIP with no history files")
+        } catch (e: ImportException) {
+            assertEquals(ImportErrorCode.NO_HISTORY_FILES, e.code)
+        }
+    }
+
+    @Test
+    fun parser_handlesUnexpectedFieldTypesAndInvalidValuesSafely() = runTest {
+        val mixedJson = """
+            [
+              {"ts": 12345, "ms_played": 45000, "master_metadata_track_name": "BadTsType"},
+              {"ts": "2026-01-01T00:00:00Z", "ms_played": "wrong", "master_metadata_track_name": "BadMsType"},
+              {"ts": "2026-01-01T00:01:00Z", "ms_played": -500, "master_metadata_track_name": "Negative"},
+              {"ts": "2026-01-01T00:02:00Z", "ms_played": 45000, "platform": {"nested": true}, "master_metadata_track_name": "ValidWithBadPlatform"}
+            ]
+        """.trimIndent()
+
+        val records = mutableListOf<NormalizedPlaybackRecord>()
+        val summary = parser.parseJsonStream(ByteArrayInputStream(mixedJson.toByteArray())) {
+            records.addAll(it)
+        }
+        assertEquals(1, summary.validRecordCount)
+        assertEquals(3, summary.invalidRecordCount)
+        assertEquals("ValidWithBadPlatform", records.single().trackName)
+        assertEquals(DeviceFamily.OTHER, records.single().deviceFamily)
+    }
+
+    @Test
+    fun analytics_appliesDefault30sAndPodcastFilter_andSupportsToggles() = runTest {
         val json = """
             [
               {
@@ -235,15 +266,10 @@ class SpotifyHistoryParserAndAnalyticsTest {
         val records = mutableListOf<NormalizedPlaybackRecord>()
         parser.parseJsonStream(ByteArrayInputStream(json.toByteArray())) { records.addAll(it) }
 
-        // Default: >=30s and podcasts excluded -> only Track A
-        val defaultSummary = SpinLogAnalytics.computeSummary(
-            records,
-            AnalyticsFilter(zoneId = ZoneOffset.UTC)
-        )
+        val defaultSummary = SpinLogAnalytics.computeSummary(records, AnalyticsFilter(zoneId = ZoneOffset.UTC))
         assertEquals(1, defaultSummary.totalPlays)
         assertEquals(180_000L, defaultSummary.totalMsPlayed)
 
-        // All plays + podcasts included -> all 3
         val fullSummary = SpinLogAnalytics.computeSummary(
             records,
             AnalyticsFilter(minMsPlayed = 0L, includePodcasts = true, zoneId = ZoneOffset.UTC)
@@ -262,21 +288,40 @@ class SpotifyHistoryParserAndAnalyticsTest {
     }
 
     @Test
-    fun parser_handlesMalformedTimestampsAndNegativeDurationsSafely() {
-        val badJson = """
-            [
-              {"ts": "not-a-timestamp", "ms_played": 10000, "master_metadata_track_name": "Bad TS"},
-              {"ts": "2026-01-01T00:00:00Z", "ms_played": -500, "master_metadata_track_name": "Negative"},
-              {"ts": "2026-01-01T00:01:00Z", "ms_played": 45000, "master_metadata_track_name": "Valid"}
-            ]
-        """.trimIndent()
-
-        val records = mutableListOf<NormalizedPlaybackRecord>()
-        val summary = parser.parseJsonStream(ByteArrayInputStream(badJson.toByteArray())) {
-            records.addAll(it)
+    fun largeScale_100kSyntheticRecords_parsesAndAggregatesAccurately() = runTest {
+        val totalRecords = 100_000
+        val sb = StringBuilder(totalRecords * 160)
+        sb.append('[')
+        val baseEpochSec = Instant.parse("2024-01-01T00:00:00Z").epochSecond
+        for (i in 0 until totalRecords) {
+            if (i > 0) sb.append(',')
+            val ts = Instant.ofEpochSecond(baseEpochSec + i.toLong() * 60L).toString()
+            val ms = if (i % 5 == 0) 10_000L else 180_000L // 20% under 30s, 80% >= 30s
+            val artistIdx = i % 47
+            val trackIdx = i % 500
+            sb.append("""{"ts":"$ts","platform":"android","ms_played":$ms,"master_metadata_track_name":"Track $trackIdx","master_metadata_album_artist_name":"Artist $artistIdx","master_metadata_album_album_name":"Album $artistIdx","spotify_track_uri":"spotify:track:synth$trackIdx","skipped":${i % 5 == 0}}""")
         }
-        assertEquals(1, summary.validRecordCount)
-        assertEquals(2, summary.invalidRecordCount)
-        assertTrue(records.single().trackName == "Valid")
+        sb.append(']')
+
+        val collected = ArrayList<NormalizedPlaybackRecord>(totalRecords)
+        val summary = parser.parseJsonStream(
+            inputStream = ByteArrayInputStream(sb.toString().toByteArray(StandardCharsets.UTF_8)),
+            batchSize = 2_000
+        ) { batch ->
+            collected.addAll(batch)
+        }
+
+        assertEquals(totalRecords, summary.validRecordCount)
+        assertEquals(0, summary.invalidRecordCount)
+        assertEquals(totalRecords, collected.size)
+
+        val stats = SpinLogAnalytics.computeSummary(collected, AnalyticsFilter(zoneId = ZoneOffset.UTC))
+        assertEquals(80_000, stats.totalPlays)
+        assertEquals(80_000L * 180_000L, stats.totalMsPlayed)
+        assertEquals(47, stats.uniqueCreators)
+
+        val topArtists = SpinLogAnalytics.topArtists(collected, AnalyticsFilter(zoneId = ZoneOffset.UTC), limit = 10)
+        assertEquals(10, topArtists.size)
+        assertTrue(topArtists.first().playCount > 0)
     }
 }

@@ -1,27 +1,39 @@
 package io.github.typekmt.spinlog.core.parser
 
+import com.google.gson.JsonParseException
 import com.google.gson.stream.JsonReader
 import com.google.gson.stream.JsonToken
+import com.google.gson.stream.MalformedJsonException
 import io.github.typekmt.spinlog.core.model.ImportParseSummary
 import io.github.typekmt.spinlog.core.model.MediaType
 import io.github.typekmt.spinlog.core.model.NormalizedPlaybackRecord
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import java.io.BufferedInputStream
+import java.io.EOFException
+import java.io.IOException
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.nio.charset.StandardCharsets
 import java.time.Instant
+import java.time.OffsetDateTime
+import java.util.zip.ZipException
 import java.util.zip.ZipInputStream
 
 /**
- * Streaming parser for Spotify Extended Streaming History `.zip` archives and `.json` files.
- * Discards `ip_addr` and other personal/unused fields on the fly without retaining them in memory.
+ * Suspend streaming parser for Spotify Extended Streaming History `.zip` archives and `.json` files.
+ * - Discards `ip_addr`, `ip_addr_decrypted`, `username`, and `user_agent_decrypted` on the fly.
+ * - Cooperates with coroutine cancellation via `ensureActive()` and always rethrows `CancellationException`.
+ * - Rejects malformed JSON, trailing garbage, corrupted ZIPs, and ZIPs containing no history files
+ *   with sanitized `ImportException` error codes.
  */
 class SpotifyHistoryParser {
 
-    fun parseZipStream(
+    suspend fun parseZipStream(
         inputStream: InputStream,
         batchSize: Int = 1_000,
-        onBatch: (List<NormalizedPlaybackRecord>) -> Unit
+        onBatch: suspend (List<NormalizedPlaybackRecord>) -> Unit
     ): ImportParseSummary {
         var filesProcessed = 0
         var validCount = 0
@@ -29,39 +41,63 @@ class SpotifyHistoryParser {
         var skippedNonHistory = 0
 
         val buffer = ArrayList<NormalizedPlaybackRecord>(batchSize)
-        fun emitRecord(record: NormalizedPlaybackRecord) {
+        suspend fun emitRecord(record: NormalizedPlaybackRecord) {
             buffer.add(record)
             validCount++
             if (buffer.size >= batchSize) {
+                currentCoroutineContext().ensureActive()
                 onBatch(ArrayList(buffer))
                 buffer.clear()
             }
         }
 
-        ZipInputStream(BufferedInputStream(inputStream)).use { zis ->
-            var entry = zis.nextEntry
-            while (entry != null) {
-                if (!entry.isDirectory) {
-                    val fileName = entry.name.substringAfterLast('/')
-                    if (isHistoryJsonFileName(fileName)) {
-                        filesProcessed++
-                        val isVideo = fileName.contains("Video", ignoreCase = true)
-                        val entryInvalid = parseJsonArray(
-                            inputStream = NonClosingInputStream(zis),
-                            isVideoFile = isVideo,
-                            onRecord = ::emitRecord
-                        )
-                        invalidCount += entryInvalid
-                    } else {
-                        skippedNonHistory++
+        try {
+            var sawAnyZipEntry = false
+            ZipInputStream(BufferedInputStream(inputStream)).use { zis ->
+                var entry = zis.nextEntry
+                while (entry != null) {
+                    sawAnyZipEntry = true
+                    currentCoroutineContext().ensureActive()
+                    if (!entry.isDirectory) {
+                        val fileName = entry.name.substringAfterLast('/')
+                        if (isHistoryJsonFileName(fileName)) {
+                            filesProcessed++
+                            val isVideo = fileName.contains("Video", ignoreCase = true)
+                            val entryInvalid = parseJsonArray(
+                                inputStream = NonClosingInputStream(zis),
+                                isVideoFile = isVideo,
+                                onRecord = { emitRecord(it) }
+                            )
+                            invalidCount += entryInvalid
+                        } else {
+                            skippedNonHistory++
+                        }
                     }
+                    zis.closeEntry()
+                    entry = zis.nextEntry
                 }
-                zis.closeEntry()
-                entry = zis.nextEntry
             }
+            if (!sawAnyZipEntry) {
+                throw ImportException(ImportErrorCode.CORRUPTED_ZIP)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: ImportException) {
+            throw e
+        } catch (e: ZipException) {
+            throw ImportException(ImportErrorCode.CORRUPTED_ZIP, e)
+        } catch (e: EOFException) {
+            throw ImportException(ImportErrorCode.CORRUPTED_ZIP, e)
+        } catch (e: IOException) {
+            throw ImportException(ImportErrorCode.IO_ERROR, e)
+        }
+
+        if (filesProcessed == 0) {
+            throw ImportException(ImportErrorCode.NO_HISTORY_FILES)
         }
 
         if (buffer.isNotEmpty()) {
+            currentCoroutineContext().ensureActive()
             onBatch(ArrayList(buffer))
             buffer.clear()
         }
@@ -74,30 +110,40 @@ class SpotifyHistoryParser {
         )
     }
 
-    fun parseJsonStream(
+    suspend fun parseJsonStream(
         inputStream: InputStream,
         fileNameHint: String = "Streaming_History_Audio.json",
         batchSize: Int = 1_000,
-        onBatch: (List<NormalizedPlaybackRecord>) -> Unit
+        onBatch: suspend (List<NormalizedPlaybackRecord>) -> Unit
     ): ImportParseSummary {
         val isVideo = fileNameHint.contains("Video", ignoreCase = true)
         var validCount = 0
         val buffer = ArrayList<NormalizedPlaybackRecord>(batchSize)
 
-        val invalidCount = parseJsonArray(
-            inputStream = inputStream,
-            isVideoFile = isVideo,
-            onRecord = { record ->
-                buffer.add(record)
-                validCount++
-                if (buffer.size >= batchSize) {
-                    onBatch(ArrayList(buffer))
-                    buffer.clear()
+        val invalidCount = try {
+            parseJsonArray(
+                inputStream = inputStream,
+                isVideoFile = isVideo,
+                onRecord = { record ->
+                    buffer.add(record)
+                    validCount++
+                    if (buffer.size >= batchSize) {
+                        currentCoroutineContext().ensureActive()
+                        onBatch(ArrayList(buffer))
+                        buffer.clear()
+                    }
                 }
-            }
-        )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: ImportException) {
+            throw e
+        } catch (e: IOException) {
+            throw ImportException(ImportErrorCode.IO_ERROR, e)
+        }
 
         if (buffer.isNotEmpty()) {
+            currentCoroutineContext().ensureActive()
             onBatch(ArrayList(buffer))
             buffer.clear()
         }
@@ -118,31 +164,55 @@ class SpotifyHistoryParser {
             fileName.startsWith("endsong", ignoreCase = true)
     }
 
-    private fun parseJsonArray(
+    private suspend fun parseJsonArray(
         inputStream: InputStream,
         isVideoFile: Boolean,
-        onRecord: (NormalizedPlaybackRecord) -> Unit
+        onRecord: suspend (NormalizedPlaybackRecord) -> Unit
     ): Int {
         var invalidCount = 0
+        var seenElements = 0
         val reader = JsonReader(InputStreamReader(inputStream, StandardCharsets.UTF_8))
-        if (reader.peek() != JsonToken.BEGIN_ARRAY) {
-            return 1
-        }
-        reader.beginArray()
-        while (reader.hasNext()) {
-            if (reader.peek() != JsonToken.BEGIN_OBJECT) {
-                reader.skipValue()
-                invalidCount++
-                continue
+        reader.isLenient = false
+        try {
+            if (reader.peek() != JsonToken.BEGIN_ARRAY) {
+                throw ImportException(ImportErrorCode.MALFORMED_JSON)
             }
-            val parsed = parseSingleObject(reader, isVideoFile)
-            if (parsed != null) {
-                onRecord(parsed)
-            } else {
-                invalidCount++
+            reader.beginArray()
+            while (reader.hasNext()) {
+                seenElements++
+                if (seenElements % CANCELLATION_CHECK_STRIDE == 0) {
+                    currentCoroutineContext().ensureActive()
+                }
+                if (reader.peek() != JsonToken.BEGIN_OBJECT) {
+                    reader.skipValue()
+                    invalidCount++
+                    continue
+                }
+                val parsed = parseSingleObject(reader, isVideoFile)
+                if (parsed != null) {
+                    onRecord(parsed)
+                } else {
+                    invalidCount++
+                }
             }
+            reader.endArray()
+            // Reject trailing non-whitespace tokens after the root array
+            if (reader.peek() != JsonToken.END_DOCUMENT) {
+                throw ImportException(ImportErrorCode.MALFORMED_JSON)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: ImportException) {
+            throw e
+        } catch (e: MalformedJsonException) {
+            throw ImportException(ImportErrorCode.MALFORMED_JSON, e)
+        } catch (e: JsonParseException) {
+            throw ImportException(ImportErrorCode.MALFORMED_JSON, e)
+        } catch (e: EOFException) {
+            throw ImportException(ImportErrorCode.MALFORMED_JSON, e)
+        } catch (e: IllegalStateException) {
+            throw ImportException(ImportErrorCode.MALFORMED_JSON, e)
         }
-        reader.endArray()
         return invalidCount
     }
 
@@ -201,15 +271,9 @@ class SpotifyHistoryParser {
         }
         reader.endObject()
 
-        val validTs = tsRaw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        val epochMs = try {
-            Instant.parse(validTs).toEpochMilli()
-        } catch (_: Exception) {
-            return null
-        }
-
+        val epochMs = parseTimestampToEpochMs(tsRaw) ?: return null
         val validMsPlayed = msPlayed?.takeIf { it in 0L..MAX_REASONABLE_MS_PLAYED } ?: return null
-        val normalizedPlatform = platformRaw?.trim().orEmpty()
+        val normalizedPlatform = platformRaw?.trim()
 
         val mediaType = when {
             !trackName.isNullOrBlank() || !spotifyTrackUri.isNullOrBlank() ->
@@ -222,16 +286,17 @@ class SpotifyHistoryParser {
         }
 
         val primaryUri = spotifyTrackUri ?: spotifyEpisodeUri ?: audiobookUri
+        val creator = artistName ?: showName ?: audiobookTitle
+        val title = trackName ?: episodeName ?: audiobookChapterTitle
         val recordHash = RecordHasher.computeHash(
-            tsRaw = validTs,
+            playedAtEpochMs = epochMs,
             msPlayed = validMsPlayed,
             mediaType = mediaType,
             primaryUri = primaryUri,
-            fallbackCreator = artistName ?: showName ?: audiobookTitle,
-            fallbackTitle = trackName ?: episodeName ?: audiobookChapterTitle,
-            fallbackAlbum = albumName,
-            platformRaw = normalizedPlatform,
-            isVideoFile = isVideoFile
+            creator = creator,
+            title = title,
+            album = albumName,
+            platformRaw = normalizedPlatform
         )
 
         return NormalizedPlaybackRecord(
@@ -249,7 +314,7 @@ class SpotifyHistoryParser {
             audiobookTitle = audiobookTitle,
             audiobookChapterTitle = audiobookChapterTitle,
             audiobookUri = audiobookUri,
-            platformRaw = normalizedPlatform,
+            platformRaw = normalizedPlatform.orEmpty(),
             deviceFamily = DeviceNormalizer.normalize(normalizedPlatform),
             connCountry = connCountry,
             reasonStart = reasonStart,
@@ -261,12 +326,30 @@ class SpotifyHistoryParser {
         )
     }
 
+    private fun parseTimestampToEpochMs(raw: String?): Long? {
+        val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return try {
+            Instant.parse(trimmed).toEpochMilli()
+        } catch (_: Exception) {
+            try {
+                OffsetDateTime.parse(trimmed).toInstant().toEpochMilli()
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+
     private fun nextNullableString(reader: JsonReader): String? {
-        return if (reader.peek() == JsonToken.NULL) {
-            reader.nextNull()
-            null
-        } else {
-            reader.nextString()
+        return when (reader.peek()) {
+            JsonToken.NULL -> {
+                reader.nextNull()
+                null
+            }
+            JsonToken.STRING -> reader.nextString()
+            else -> {
+                reader.skipValue()
+                null
+            }
         }
     }
 
@@ -280,7 +363,12 @@ class SpotifyHistoryParser {
                 try {
                     reader.nextLong()
                 } catch (_: NumberFormatException) {
-                    reader.nextDouble().toLong()
+                    val asDouble = reader.nextDouble()
+                    if (asDouble.isFinite() && asDouble == asDouble.toLong().toDouble()) {
+                        asDouble.toLong()
+                    } else {
+                        null
+                    }
                 }
             }
             else -> {
@@ -315,5 +403,6 @@ class SpotifyHistoryParser {
     companion object {
         // Guard against corrupted durations (> 24 hours for a single playback event)
         private const val MAX_REASONABLE_MS_PLAYED = 86_400_000L
+        private const val CANCELLATION_CHECK_STRIDE = 250
     }
 }

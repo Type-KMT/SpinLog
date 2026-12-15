@@ -43,6 +43,7 @@ import java.util.Locale
 fun MainScreen(viewModel: MainViewModel) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     var showResetDialog by remember { mutableStateOf(false) }
+    val isBusy = state.isImporting || state.isClearing
 
     val filePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -80,7 +81,7 @@ fun MainScreen(viewModel: MainViewModel) {
 
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Button(
-                    enabled = !state.isImporting,
+                    enabled = !isBusy,
                     onClick = {
                         filePickerLauncher.launch(
                             arrayOf("application/zip", "application/json", "application/octet-stream", "*/*")
@@ -92,7 +93,7 @@ fun MainScreen(viewModel: MainViewModel) {
 
                 if (state.summary != null) {
                     OutlinedButton(
-                        enabled = !state.isImporting,
+                        enabled = !isBusy,
                         onClick = { showResetDialog = true }
                     ) {
                         Text("初期化")
@@ -104,6 +105,12 @@ fun MainScreen(viewModel: MainViewModel) {
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 Text(
                     text = "取り込み中... ${state.importingProcessedCount} 件処理済み",
+                    style = MaterialTheme.typography.labelLarge
+                )
+            } else if (state.isClearing) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                Text(
+                    text = "データを初期化中...",
                     style = MaterialTheme.typography.labelLarge
                 )
             }
