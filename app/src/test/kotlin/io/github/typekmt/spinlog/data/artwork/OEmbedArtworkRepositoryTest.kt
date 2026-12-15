@@ -24,6 +24,17 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
+import java.io.IOException
+import java.io.InputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -363,5 +374,277 @@ class OEmbedArtworkRepositoryTest {
                 bombRepo.loadArtworkOnDemand("spotify:track:5555555555555555555555", allowed)
             )
             assertEquals(0, bombRepo.getCachedEntryCount())
+        }
+
+    private class BlockingFakeHttpURLConnection(
+        url: URL,
+        private val blockOnResponseCode: Boolean,
+        private val enteredLatch: CountDownLatch,
+        private val disconnectedLatch: CountDownLatch,
+        private val inputClosedLatch: CountDownLatch = CountDownLatch(1)
+    ) : HttpURLConnection(url) {
+        private val disconnected = AtomicBoolean(false)
+        private val unblockLatch = CountDownLatch(1)
+
+        override fun connect() {}
+
+        override fun usingProxy(): Boolean = false
+
+        override fun disconnect() {
+            disconnected.set(true)
+            disconnectedLatch.countDown()
+            unblockLatch.countDown()
+        }
+
+        override fun getResponseCode(): Int {
+            if (blockOnResponseCode) {
+                enteredLatch.countDown()
+                unblockLatch.await(10, TimeUnit.SECONDS)
+                if (disconnected.get()) {
+                    throw IOException("Connection disconnected")
+                }
+            }
+            return HTTP_OK
+        }
+
+        override fun getInputStream(): InputStream {
+            return object : InputStream() {
+                override fun read(): Int {
+                    enteredLatch.countDown()
+                    unblockLatch.await(10, TimeUnit.SECONDS)
+                    throw IOException("Stream aborted")
+                }
+
+                override fun read(b: ByteArray, off: Int, len: Int): Int {
+                    enteredLatch.countDown()
+                    unblockLatch.await(10, TimeUnit.SECONDS)
+                    throw IOException("Stream aborted")
+                }
+
+                override fun close() {
+                    inputClosedLatch.countDown()
+                    unblockLatch.countDown()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun httpsClient_cancelDuringBlockingResponseAndRead_disconnectsImmediatelyWithoutWaitingForUnblock() =
+        runBlocking(Dispatchers.Default) {
+            val executor = Executors.newFixedThreadPool(2)
+            try {
+                // Case A: Blocking inside getResponseCode()
+                val responseEntered = CountDownLatch(1)
+                val responseDisconnected = CountDownLatch(1)
+                val clientA = HttpsOEmbedNetworkClient(
+                    connectionOpener = { url ->
+                        BlockingFakeHttpURLConnection(
+                            url = url,
+                            blockOnResponseCode = true,
+                            enteredLatch = responseEntered,
+                            disconnectedLatch = responseDisconnected
+                        )
+                    },
+                    ioExecutor = executor
+                )
+                val jobA = launch {
+                    clientA.fetchOEmbedJson(
+                        "https://open.spotify.com/oembed?url=https%3A%2F%2Fopen.spotify.com%2Ftrack%2F4uLU6hMCjMI75M1A2tKUQC"
+                    )
+                }
+                assertTrue("Expected responseCode() to be entered", responseEntered.await(5, TimeUnit.SECONDS))
+                withTimeout(3_000L) { jobA.cancelAndJoin() }
+                assertTrue("Expected disconnect() to be called immediately on cancel", responseDisconnected.await(2, TimeUnit.SECONDS))
+                assertTrue(jobA.isCancelled)
+
+                // Case B: Blocking inside inputStream.read()
+                val readEntered = CountDownLatch(1)
+                val readDisconnected = CountDownLatch(1)
+                val inputClosed = CountDownLatch(1)
+                val clientB = HttpsOEmbedNetworkClient(
+                    connectionOpener = { url ->
+                        BlockingFakeHttpURLConnection(
+                            url = url,
+                            blockOnResponseCode = false,
+                            enteredLatch = readEntered,
+                            disconnectedLatch = readDisconnected,
+                            inputClosedLatch = inputClosed
+                        )
+                    },
+                    ioExecutor = executor
+                )
+                val jobB = launch {
+                    clientB.fetchImageBytes("https://i.scdn.co/image/blocking_read_test")
+                }
+                assertTrue("Expected input.read() to be entered", readEntered.await(5, TimeUnit.SECONDS))
+                withTimeout(3_000L) { jobB.cancelAndJoin() }
+                assertTrue("Expected disconnect() on cancel during read", readDisconnected.await(2, TimeUnit.SECONDS))
+                assertTrue("Expected inputStream.close() on cancel during read", inputClosed.await(2, TimeUnit.SECONDS))
+                assertTrue(jobB.isCancelled)
+            } finally {
+                executor.shutdownNow()
+            }
+        }
+
+    @Test
+    fun loadArtwork_cachedDecodeRace_revocationClearOrReEnableDuringDecode_preventsStaleReady() =
+        runBlocking(Dispatchers.Default) {
+            val validPng = createValidSmallPng(16, 16)
+            val uri = "spotify:track:7777777777777777777777"
+            val seedClient = FakeOEmbedNetworkClient(
+                oEmbedResponse = { """{"title":"DecodeRace","thumbnail_url":"https://i.scdn.co/image/decoderace"}""" },
+                imageResponse = { validPng }
+            )
+            val cacheRoot = tempFolder.newFolder("decodeRaceDir")
+            val seedRepo = OEmbedArtworkRepository(cacheRoot, seedClient)
+            val allowed = PrivacySettings(offlineOnlyMode = false, oEmbedArtworkOptIn = true)
+            assertTrue(seedRepo.loadArtworkOnDemand(uri, allowed) is ArtworkLoadResult.Ready)
+
+            // Case A: Revoke and immediately re-enable during cached decode -> generation mismatch blocks Ready
+            val decodeStartedA = CompletableDeferred<Unit>()
+            val releaseDecodeA = CompletableDeferred<Unit>()
+            val delayedDecoderA = object : ArtworkImageDecoder {
+                override suspend fun decodeSafely(bytes: ByteArray, targetSizePx: Int): Bitmap? {
+                    decodeStartedA.complete(Unit)
+                    releaseDecodeA.await()
+                    return SafeArtworkImageDecoder.decodeSafely(bytes, targetSizePx)
+                }
+            }
+            val noNetClient = FakeOEmbedNetworkClient(
+                oEmbedResponse = { throw AssertionError("Must not hit network on cache hit") },
+                imageResponse = { throw AssertionError("Must not hit network on cache hit") }
+            )
+            val repoA = OEmbedArtworkRepository(cacheRoot, noNetClient, imageDecoder = delayedDecoderA)
+            val policyRef = AtomicReference(PrivacyPolicySnapshot(allowed, generation = 1L))
+            val jobA = async { repoA.loadArtworkOnDemand(uri) { policyRef.get() } }
+            decodeStartedA.await()
+            policyRef.set(PrivacyPolicySnapshot(PrivacySettings(offlineOnlyMode = false, oEmbedArtworkOptIn = false), generation = 2L))
+            policyRef.set(PrivacyPolicySnapshot(allowed, generation = 3L))
+            releaseDecodeA.complete(Unit)
+            assertEquals(ArtworkLoadResult.BlockedByPrivacy, jobA.await())
+
+            // Case B: clearCache() called during cached decode -> cacheEpoch mismatch blocks Ready
+            val decodeStartedB = CompletableDeferred<Unit>()
+            val releaseDecodeB = CompletableDeferred<Unit>()
+            val delayedDecoderB = object : ArtworkImageDecoder {
+                override suspend fun decodeSafely(bytes: ByteArray, targetSizePx: Int): Bitmap? {
+                    decodeStartedB.complete(Unit)
+                    releaseDecodeB.await()
+                    return SafeArtworkImageDecoder.decodeSafely(bytes, targetSizePx)
+                }
+            }
+            val repoB = OEmbedArtworkRepository(cacheRoot, noNetClient, imageDecoder = delayedDecoderB)
+            val fixedPolicy = PrivacyPolicySnapshot(allowed, generation = 5L)
+            val jobB = async { repoB.loadArtworkOnDemand(uri) { fixedPolicy } }
+            decodeStartedB.await()
+            assertTrue(repoB.clearCache().isFullyCleared)
+            releaseDecodeB.complete(Unit)
+            assertEquals(ArtworkLoadResult.BlockedByPrivacy, jobB.await())
+        }
+
+    @Test
+    fun loadArtwork_commitRace_revocationDuringDiskWrite_rollsBackDiskAndMemoryAndReturnsBlocked() =
+        runBlocking(Dispatchers.Default) {
+            val validPng = createValidSmallPng(16, 16)
+            val uri = "spotify:track:8888888888888888888888"
+            val policyRef = AtomicReference(
+                PrivacyPolicySnapshot(PrivacySettings(offlineOnlyMode = false, oEmbedArtworkOptIn = true), generation = 1L)
+            )
+            val client = FakeOEmbedNetworkClient(
+                oEmbedResponse = { """{"title":"CommitRace","thumbnail_url":"https://i.scdn.co/image/commitrace"}""" },
+                imageResponse = { validPng }
+            )
+            val cacheRoot = tempFolder.newFolder("commitRaceDir")
+            val repo = OEmbedArtworkRepository(
+                baseCacheDir = cacheRoot,
+                networkClient = client,
+                onDiskCacheWrittenHook = {
+                    // Simulate revocation happening right as disk write completes
+                    policyRef.set(
+                        PrivacyPolicySnapshot(PrivacySettings(offlineOnlyMode = false, oEmbedArtworkOptIn = false), generation = 2L)
+                    )
+                }
+            )
+
+            val result = repo.loadArtworkOnDemand(uri) { policyRef.get() }
+            assertEquals(ArtworkLoadResult.BlockedByPrivacy, result)
+            val status = repo.getCacheStatus()
+            assertEquals(0, status.displayableEntryCount)
+            assertEquals(0, status.physicalDiskFileCount)
+            assertFalse(status.hasClearableOrResidualData)
+        }
+
+    @Test
+    fun cacheAccounting_handlesExpiredImgDeleteFailure_tmpDeleteFailure_andDirectoryListingFailure() =
+        runBlocking(Dispatchers.Default) {
+            val nowMs = 1_700_000_000_000L
+            val noNet = FakeOEmbedNetworkClient(
+                oEmbedResponse = { null },
+                imageResponse = { null }
+            )
+
+            // Case A: Expired .img file fails to delete -> counted as physical residual & clearCache fails
+            val expiredRoot = tempFolder.newFolder("expiredFailDir")
+            val expiredSub = File(expiredRoot, OEmbedArtworkRepository.CACHE_SUBDIR).apply { mkdirs() }
+            val expiredFile = File(expiredSub, "expired_key${OEmbedArtworkRepository.IMG_EXT}").apply {
+                writeBytes(byteArrayOf(1, 2, 3))
+                setLastModified(nowMs - OEmbedArtworkRepository.DEFAULT_TTL_MS - 10_000L)
+            }
+            val expiredRepo = OEmbedArtworkRepository(
+                baseCacheDir = expiredRoot,
+                networkClient = noNet,
+                clockMs = { nowMs },
+                fileDeleter = { false }
+            )
+            val expiredStatus = expiredRepo.getCacheStatus()
+            assertEquals(0, expiredStatus.displayableEntryCount)
+            assertEquals(1, expiredStatus.physicalDiskFileCount)
+            assertTrue(expiredStatus.hasClearableOrResidualData)
+            val expiredClear = expiredRepo.clearCache()
+            assertFalse(expiredClear.isFullyCleared)
+            assertEquals(1, expiredClear.failedDiskCount)
+            assertEquals(1, expiredClear.remainingCount)
+            assertEquals(0, expiredClear.remainingDisplayableCount)
+            assertTrue(expiredFile.exists())
+
+            // Case B: Residual .tmp file fails to delete -> counted as physical residual & clearCache fails
+            val tmpRoot = tempFolder.newFolder("tmpFailDir")
+            val tmpSub = File(tmpRoot, OEmbedArtworkRepository.CACHE_SUBDIR).apply { mkdirs() }
+            val tmpFile = File(tmpSub, "partial_key${OEmbedArtworkRepository.TMP_EXT}").apply {
+                writeBytes(byteArrayOf(4, 5, 6))
+            }
+            val tmpRepo = OEmbedArtworkRepository(
+                baseCacheDir = tmpRoot,
+                networkClient = noNet,
+                clockMs = { nowMs },
+                fileDeleter = { false }
+            )
+            val tmpStatus = tmpRepo.getCacheStatus()
+            assertEquals(0, tmpStatus.displayableEntryCount)
+            assertEquals(1, tmpStatus.physicalDiskFileCount)
+            assertTrue(tmpStatus.hasClearableOrResidualData)
+            val tmpClear = tmpRepo.clearCache()
+            assertFalse(tmpClear.isFullyCleared)
+            assertEquals(1, tmpClear.failedDiskCount)
+            assertEquals(1, tmpClear.remainingCount)
+            assertEquals(0, tmpClear.remainingDisplayableCount)
+            assertTrue(tmpFile.exists())
+
+            // Case C: Directory listing fails (listFiles returns null) -> NEVER treated as 0 / fully cleared
+            val listFailRoot = tempFolder.newFolder("listFailDir")
+            File(listFailRoot, OEmbedArtworkRepository.CACHE_SUBDIR).mkdirs()
+            val listFailRepo = OEmbedArtworkRepository(
+                baseCacheDir = listFailRoot,
+                networkClient = noNet,
+                clockMs = { nowMs },
+                fileLister = { null }
+            )
+            val listFailStatus = listFailRepo.getCacheStatus()
+            assertTrue(listFailStatus.directoryListingFailed)
+            assertTrue(listFailStatus.hasClearableOrResidualData)
+            val listFailClear = listFailRepo.clearCache()
+            assertTrue(listFailClear.directoryListingFailed)
+            assertFalse(listFailClear.isFullyCleared)
         }
 }

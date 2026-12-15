@@ -26,6 +26,7 @@ import io.github.typekmt.spinlog.core.model.YearlyBucket
 import io.github.typekmt.spinlog.core.parser.ImportErrorCode
 import io.github.typekmt.spinlog.core.parser.ImportException
 import io.github.typekmt.spinlog.data.artwork.ArtworkLoadResult
+import io.github.typekmt.spinlog.data.artwork.CacheClearResult
 import io.github.typekmt.spinlog.data.artwork.OEmbedArtworkRepository
 import io.github.typekmt.spinlog.data.local.ImportBatchEntity
 import io.github.typekmt.spinlog.data.local.SpinLogDatabase
@@ -44,6 +45,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicLong
 
 sealed interface ArtworkUiState {
     data object Idle : ArtworkUiState
@@ -58,6 +60,7 @@ data class MainUiState(
     val hasAnyRecords: Boolean = false,
     val isImporting: Boolean = false,
     val isClearing: Boolean = false,
+    val isClearingArtworkCache: Boolean = false,
     val importingProcessedCount: Int = 0,
     val lastOutcome: ImportOutcome? = null,
     val errorMessage: String? = null,
@@ -84,10 +87,21 @@ data class MainUiState(
     val deepDiveArtwork: ArtworkUiState = ArtworkUiState.Idle,
     val privacySettings: PrivacySettings = PrivacySettings(),
     val artworkCacheCount: Int = 0,
+    val artworkResidualFileCount: Int = 0,
+    val artworkCacheListingFailed: Boolean = false,
     val artworkCacheErrorMessage: String? = null
 ) {
     val hasImportBatches: Boolean
         get() = importBatches.isNotEmpty()
+
+    val isBusy: Boolean
+        get() = isImporting || isClearing || isClearingArtworkCache
+
+    val hasClearableArtworkCache: Boolean
+        get() = artworkCacheCount > 0 ||
+            artworkResidualFileCount > 0 ||
+            artworkCacheListingFailed ||
+            artworkCacheErrorMessage != null
 
     val activeRankings: List<RankedItem>
         get() = when (rankingCategory) {
@@ -117,11 +131,12 @@ class MainViewModel internal constructor(
     private val importStatusFlow = MutableStateFlow(ImportStatus())
     private val artworkStatusFlow = MutableStateFlow(ArtworkStatus())
 
+    private val artworkRequestSeq = AtomicLong(0L)
     private var artworkLoadJob: Job? = null
 
     init {
         viewModelScope.launch {
-            refreshArtworkCacheCount()
+            refreshArtworkCacheStatus()
         }
     }
 
@@ -229,6 +244,7 @@ class MainViewModel internal constructor(
             hasAnyRecords = analytics.hasAnyRecords,
             isImporting = status.isImporting,
             isClearing = status.isClearing,
+            isClearingArtworkCache = artworkStatus.isClearingCache,
             importingProcessedCount = status.processedCount,
             lastOutcome = status.lastOutcome,
             errorMessage = status.errorMessage,
@@ -255,6 +271,8 @@ class MainViewModel internal constructor(
             deepDiveArtwork = visibleArtwork,
             privacySettings = privacy,
             artworkCacheCount = artworkStatus.cacheCount,
+            artworkResidualFileCount = artworkStatus.residualDiskFileCount,
+            artworkCacheListingFailed = artworkStatus.cacheListingFailed,
             artworkCacheErrorMessage = artworkStatus.cacheErrorMessage
         )
     }.stateIn(
@@ -265,7 +283,7 @@ class MainViewModel internal constructor(
 
     fun importFile(uri: Uri) {
         val current = importStatusFlow.value
-        if (current.isImporting || current.isClearing) return
+        if (current.isImporting || current.isClearing || artworkStatusFlow.value.isClearingCache) return
 
         viewModelScope.launch {
             importStatusFlow.value = current.copy(
@@ -396,6 +414,7 @@ class MainViewModel internal constructor(
     }
 
     fun navigateBackFromDeepDive() {
+        artworkRequestSeq.incrementAndGet()
         artworkLoadJob?.cancel()
         deepDiveStackFlow.update { stack ->
             if (stack.isEmpty()) stack else stack.dropLast(1)
@@ -403,18 +422,22 @@ class MainViewModel internal constructor(
     }
 
     fun closeDeepDive() {
+        artworkRequestSeq.incrementAndGet()
         artworkLoadJob?.cancel()
         deepDiveStackFlow.value = emptyList()
     }
 
     /**
      * Loads Spotify oEmbed artwork strictly on demand for [spotifyUri], passing a live
-     * [PrivacyPolicySnapshot] supplier so mid-flight revocation or cache clear aborts follow-up
-     * requests and prevents stale writes or UI publication.
+     * [PrivacyPolicySnapshot] supplier and verifying request sequence, policy generation,
+     * cacheEpoch, and cancellation before publishing any result to UI.
      */
     fun requestArtworkForUri(spotifyUri: String?) {
+        if (importStatusFlow.value.isClearing || artworkStatusFlow.value.isClearingCache) return
+        val requestSeq = artworkRequestSeq.incrementAndGet()
         artworkLoadJob?.cancel()
         val startPolicy = privacyPreferences.currentPolicySnapshot()
+        val startCacheEpoch = artworkRepository.currentCacheEpoch()
         if (spotifyUri.isNullOrBlank()) {
             artworkStatusFlow.update { it.copy(uri = null, state = ArtworkUiState.Unavailable) }
             return
@@ -429,25 +452,38 @@ class MainViewModel internal constructor(
                 spotifyUri = spotifyUri,
                 policyProvider = { privacyPreferences.currentPolicySnapshot() }
             )
-            if (!isActive) return@launch
+            if (!isActive || artworkRequestSeq.get() != requestSeq || importStatusFlow.value.isClearing) {
+                if (result is ArtworkLoadResult.Ready) result.bitmap.recycle()
+                return@launch
+            }
             val latestPolicy = privacyPreferences.currentPolicySnapshot()
+            val latestCacheEpoch = artworkRepository.currentCacheEpoch()
+            val generationOrEpochChanged =
+                latestPolicy.generation != startPolicy.generation ||
+                    latestCacheEpoch != startCacheEpoch
             val mapped = when {
-                !latestPolicy.settings.oEmbedArtworkOptIn -> ArtworkUiState.BlockedByPrivacy
-                result is ArtworkLoadResult.Ready -> {
-                    if (!result.fromCache && latestPolicy.generation != startPolicy.generation) {
-                        ArtworkUiState.BlockedByPrivacy
-                    } else {
-                        ArtworkUiState.Ready(result.bitmap, result.fromCache)
-                    }
+                !latestPolicy.settings.oEmbedArtworkOptIn || generationOrEpochChanged -> {
+                    if (result is ArtworkLoadResult.Ready) result.bitmap.recycle()
+                    ArtworkUiState.BlockedByPrivacy
                 }
+                result is ArtworkLoadResult.Ready -> ArtworkUiState.Ready(result.bitmap, result.fromCache)
                 result is ArtworkLoadResult.BlockedByPrivacy -> ArtworkUiState.BlockedByPrivacy
                 result is ArtworkLoadResult.Unavailable -> ArtworkUiState.Unavailable
                 else -> ArtworkUiState.Failed
             }
-            val cacheCount = artworkRepository.getCachedEntryCount()
-            if (!isActive) return@launch
+            val cacheStatus = artworkRepository.getCacheStatus()
+            if (!isActive || artworkRequestSeq.get() != requestSeq || importStatusFlow.value.isClearing) {
+                if (mapped is ArtworkUiState.Ready) mapped.bitmap.recycle()
+                return@launch
+            }
             artworkStatusFlow.update {
-                it.copy(uri = spotifyUri, state = mapped, cacheCount = cacheCount)
+                it.copy(
+                    uri = spotifyUri,
+                    state = mapped,
+                    cacheCount = cacheStatus.displayableEntryCount,
+                    residualDiskFileCount = cacheStatus.physicalDiskFileCount,
+                    cacheListingFailed = cacheStatus.directoryListingFailed
+                )
             }
         }
     }
@@ -456,6 +492,7 @@ class MainViewModel internal constructor(
         // Advance policy generation first so in-flight requests detect revocation immediately
         privacyPreferences.setOfflineOnlyMode(enabled)
         if (enabled) {
+            artworkRequestSeq.incrementAndGet()
             artworkLoadJob?.cancel()
             artworkStatusFlow.update { current ->
                 if (current.state == ArtworkUiState.Loading) {
@@ -471,77 +508,147 @@ class MainViewModel internal constructor(
         // Advance policy generation first so in-flight requests detect revocation immediately
         privacyPreferences.setOEmbedArtworkOptIn(enabled)
         if (!enabled) {
+            artworkRequestSeq.incrementAndGet()
             artworkLoadJob?.cancel()
             artworkStatusFlow.update { it.copy(uri = null, state = ArtworkUiState.BlockedByPrivacy) }
         }
     }
 
     fun clearArtworkCache() {
+        val importState = importStatusFlow.value
+        if (importState.isClearing || importState.isImporting || artworkStatusFlow.value.isClearingCache) return
+        artworkRequestSeq.incrementAndGet()
         artworkLoadJob?.cancel()
         viewModelScope.launch {
-            val result = artworkRepository.clearCache()
-            val errorMsg = if (result.isFullyCleared) {
-                null
-            } else {
-                "一部のアートワークキャッシュを削除できませんでした（残存: ${result.remainingCount}件）。"
-            }
-            artworkStatusFlow.update {
-                it.copy(
-                    uri = null,
-                    state = ArtworkUiState.Idle,
-                    cacheCount = result.remainingCount,
-                    cacheErrorMessage = errorMsg
-                )
+            artworkStatusFlow.update { it.copy(isClearingCache = true, cacheErrorMessage = null) }
+            try {
+                val result = try {
+                    artworkRepository.clearCache()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    CacheClearResult(
+                        deletedMemoryCount = 0,
+                        deletedDiskCount = 0,
+                        failedDiskCount = 0,
+                        remainingCount = 0,
+                        remainingDisplayableCount = 0,
+                        directoryListingFailed = true
+                    )
+                }
+                val errorMsg = buildArtworkCacheErrorMessage(result)
+                artworkStatusFlow.update {
+                    it.copy(
+                        uri = null,
+                        state = ArtworkUiState.Idle,
+                        cacheCount = result.remainingDisplayableCount,
+                        residualDiskFileCount = result.remainingCount,
+                        cacheListingFailed = result.directoryListingFailed,
+                        isClearingCache = false,
+                        cacheErrorMessage = errorMsg
+                    )
+                }
+            } catch (e: CancellationException) {
+                artworkStatusFlow.update { it.copy(isClearingCache = false) }
+                throw e
             }
         }
     }
 
     fun clearAllData() {
         val current = importStatusFlow.value
-        if (current.isImporting || current.isClearing) return
+        if (current.isImporting || current.isClearing || artworkStatusFlow.value.isClearingCache) return
 
+        artworkRequestSeq.incrementAndGet()
         artworkLoadJob?.cancel()
         viewModelScope.launch {
             importStatusFlow.value = current.copy(isClearing = true, errorMessage = null)
             artworkStatusFlow.update { it.copy(cacheErrorMessage = null) }
+            var dbCleared = false
             try {
                 // 1. Clear Room database first
                 repository.clearAllData()
+                dbCleared = true
+                queryConfigFlow.update { it.copy(periodSelection = PeriodSelection.AllTime) }
+                timelineConfigFlow.value = TimelineConfig()
+                deepDiveStackFlow.value = emptyList()
+
+                // 2. Clear artwork cache BEFORE releasing isClearing so imports/fetches/duplicate clears cannot race
+                val cacheResult = try {
+                    artworkRepository.clearCache()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    CacheClearResult(
+                        deletedMemoryCount = 0,
+                        deletedDiskCount = 0,
+                        failedDiskCount = 0,
+                        remainingCount = 0,
+                        remainingDisplayableCount = 0,
+                        directoryListingFailed = true
+                    )
+                }
+                val cacheError = buildClearAllCacheErrorMessage(cacheResult)
+                artworkStatusFlow.value = ArtworkStatus(
+                    uri = null,
+                    state = ArtworkUiState.Idle,
+                    cacheCount = cacheResult.remainingDisplayableCount,
+                    residualDiskFileCount = cacheResult.remainingCount,
+                    cacheListingFailed = cacheResult.directoryListingFailed,
+                    isClearingCache = false,
+                    cacheErrorMessage = cacheError
+                )
             } catch (e: CancellationException) {
-                importStatusFlow.value = importStatusFlow.value.copy(isClearing = false)
                 throw e
             } catch (_: Exception) {
-                importStatusFlow.value = importStatusFlow.value.copy(
-                    isClearing = false,
-                    errorMessage = "データの初期化に失敗しました。"
-                )
-                return@launch
+                if (!dbCleared) {
+                    importStatusFlow.value = importStatusFlow.value.copy(
+                        isClearing = false,
+                        errorMessage = "データの初期化に失敗しました。"
+                    )
+                    return@launch
+                }
+            } finally {
+                if (dbCleared) {
+                    importStatusFlow.value = ImportStatus(isClearing = false)
+                } else if (importStatusFlow.value.isClearing) {
+                    importStatusFlow.value = importStatusFlow.value.copy(isClearing = false)
+                }
             }
+        }
+    }
 
-            // 2. DB reset succeeded -> reset DB/navigation state and clear artwork cache separately
-            importStatusFlow.value = ImportStatus()
-            queryConfigFlow.update { it.copy(periodSelection = PeriodSelection.AllTime) }
-            timelineConfigFlow.value = TimelineConfig()
-            deepDiveStackFlow.value = emptyList()
-
-            val cacheResult = artworkRepository.clearCache()
-            val cacheError = if (cacheResult.isFullyCleared) {
-                null
-            } else {
-                "再生履歴と取り込み履歴は初期化されましたが、一部のアートワークキャッシュ（${cacheResult.remainingCount}件）を削除できませんでした。"
-            }
-            artworkStatusFlow.value = ArtworkStatus(
-                uri = null,
-                state = ArtworkUiState.Idle,
-                cacheCount = cacheResult.remainingCount,
-                cacheErrorMessage = cacheError
+    private suspend fun refreshArtworkCacheStatus() {
+        val status = artworkRepository.getCacheStatus()
+        val listingErr = if (status.directoryListingFailed) {
+            "アートワークキャッシュ一覧の確認に失敗したため残存状態が不明です。再度削除をお試しください。"
+        } else {
+            null
+        }
+        artworkStatusFlow.update {
+            it.copy(
+                cacheCount = status.displayableEntryCount,
+                residualDiskFileCount = status.physicalDiskFileCount,
+                cacheListingFailed = status.directoryListingFailed,
+                cacheErrorMessage = listingErr ?: it.cacheErrorMessage
             )
         }
     }
 
-    private suspend fun refreshArtworkCacheCount() {
-        val count = artworkRepository.getCachedEntryCount()
-        artworkStatusFlow.update { it.copy(cacheCount = count) }
+    private fun buildArtworkCacheErrorMessage(result: CacheClearResult): String? = when {
+        result.directoryListingFailed ->
+            "アートワークキャッシュ一覧の確認に失敗したため残存状態が不明です。再度削除をお試しください。"
+        !result.isFullyCleared ->
+            "一部のアートワークキャッシュファイルを削除できませんでした（残存ファイル: ${result.remainingCount}件）。再度削除をお試しください。"
+        else -> null
+    }
+
+    private fun buildClearAllCacheErrorMessage(result: CacheClearResult): String? = when {
+        result.directoryListingFailed ->
+            "再生履歴と取り込み履歴は初期化されましたが、アートワークキャッシュ一覧の確認に失敗したため残存状態が不明です。再度削除をお試しください。"
+        !result.isFullyCleared ->
+            "再生履歴と取り込み履歴は初期化されましたが、一部のアートワークキャッシュファイルを削除できませんでした（残存ファイル: ${result.remainingCount}件）。再度削除をお試しください。"
+        else -> null
     }
 
     private fun toSafeUserMessage(code: ImportErrorCode): String = when (code) {
@@ -583,6 +690,9 @@ class MainViewModel internal constructor(
         val uri: String? = null,
         val state: ArtworkUiState = ArtworkUiState.Idle,
         val cacheCount: Int = 0,
+        val residualDiskFileCount: Int = 0,
+        val cacheListingFailed: Boolean = false,
+        val isClearingCache: Boolean = false,
         val cacheErrorMessage: String? = null
     )
 

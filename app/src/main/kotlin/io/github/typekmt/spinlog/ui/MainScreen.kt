@@ -76,12 +76,64 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
-private enum class MainTab(val label: String, val icon: ImageVector) {
+internal enum class MainTab(val label: String, val icon: ImageVector) {
     OVERVIEW("ホーム", Icons.Rounded.Dashboard),
     TRENDS("推移", Icons.Rounded.BarChart),
     RANKINGS("ランキング", Icons.Rounded.Leaderboard),
     TIMELINE("履歴", Icons.Rounded.History),
     DATA("データ", Icons.Rounded.Storage)
+}
+
+internal enum class MainScreenSurface {
+    DEEP_DIVE,
+    ONBOARDING,
+    TABS
+}
+
+internal data class MainScreenBranchDecision(
+    val surface: MainScreenSurface,
+    val showBottomNavigation: Boolean,
+    val showsPrivacyAndCacheControls: Boolean,
+    val showsArtworkCacheError: Boolean,
+    val canInvokeClearArtworkCache: Boolean,
+    val canInvokeImport: Boolean
+)
+
+internal fun resolveMainScreenBranch(
+    state: MainUiState,
+    selectedTab: MainTab
+): MainScreenBranchDecision {
+    val isBusy = state.isBusy
+    if (state.deepDiveReport != null) {
+        return MainScreenBranchDecision(
+            surface = MainScreenSurface.DEEP_DIVE,
+            showBottomNavigation = false,
+            showsPrivacyAndCacheControls = false,
+            showsArtworkCacheError = false,
+            canInvokeClearArtworkCache = false,
+            canInvokeImport = false
+        )
+    }
+    val showTabs = state.hasAnyRecords || state.hasImportBatches
+    if (!showTabs) {
+        return MainScreenBranchDecision(
+            surface = MainScreenSurface.ONBOARDING,
+            showBottomNavigation = false,
+            showsPrivacyAndCacheControls = true,
+            showsArtworkCacheError = state.artworkCacheErrorMessage != null,
+            canInvokeClearArtworkCache = state.hasClearableArtworkCache && !isBusy,
+            canInvokeImport = !isBusy
+        )
+    }
+    val onDataTab = selectedTab == MainTab.DATA
+    return MainScreenBranchDecision(
+        surface = MainScreenSurface.TABS,
+        showBottomNavigation = true,
+        showsPrivacyAndCacheControls = onDataTab,
+        showsArtworkCacheError = onDataTab && state.artworkCacheErrorMessage != null,
+        canInvokeClearArtworkCache = onDataTab && state.hasClearableArtworkCache && !isBusy,
+        canInvokeImport = onDataTab && !isBusy
+    )
 }
 
 private enum class TrendGranularity(val label: String) {
@@ -99,8 +151,8 @@ fun MainScreen(viewModel: MainViewModel) {
     var selectedTab by rememberSaveable { mutableStateOf(MainTab.OVERVIEW) }
     var trendGranularity by rememberSaveable { mutableStateOf(TrendGranularity.MONTHLY) }
     var showResetDialog by remember { mutableStateOf(false) }
-    val isBusy = state.isImporting || state.isClearing
-    val showTabs = state.hasAnyRecords || state.hasImportBatches
+    val isBusy = state.isBusy
+    val branch = resolveMainScreenBranch(state, selectedTab)
 
     // When batches exist with 0 valid playback records, open Data tab so results, history, and reset are immediately reachable
     LaunchedEffect(state.hasAnyRecords, state.hasImportBatches) {
@@ -184,7 +236,7 @@ fun MainScreen(viewModel: MainViewModel) {
             }
         },
         bottomBar = {
-            if (showTabs && activeDeepDive == null) {
+            if (branch.showBottomNavigation) {
                 NavigationBar {
                     MainTab.entries.forEach { tab ->
                         NavigationBarItem(
@@ -198,7 +250,7 @@ fun MainScreen(viewModel: MainViewModel) {
             }
         }
     ) { innerPadding ->
-        if (activeDeepDive != null) {
+        if (branch.surface == MainScreenSurface.DEEP_DIVE && activeDeepDive != null) {
             DeepDiveContent(
                 report = activeDeepDive,
                 archiveEarliestEpochMs = state.archiveEarliestEpochMs,
@@ -212,11 +264,14 @@ fun MainScreen(viewModel: MainViewModel) {
                     .fillMaxSize()
                     .padding(innerPadding)
             )
-        } else if (!showTabs) {
+        } else if (branch.surface == MainScreenSurface.ONBOARDING) {
             EmptyOnboardingContent(
                 state = state,
                 isBusy = isBusy,
                 onImportClick = launchFilePicker,
+                onToggleOfflineOnly = viewModel::setOfflineOnlyMode,
+                onToggleOEmbedOptIn = viewModel::setOEmbedArtworkOptIn,
+                onClearArtworkCache = viewModel::clearArtworkCache,
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding)
@@ -393,6 +448,9 @@ private fun EmptyOnboardingContent(
     state: MainUiState,
     isBusy: Boolean,
     onImportClick: () -> Unit,
+    onToggleOfflineOnly: (Boolean) -> Unit,
+    onToggleOEmbedOptIn: (Boolean) -> Unit,
+    onClearArtworkCache: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     LazyColumn(
@@ -435,14 +493,27 @@ private fun EmptyOnboardingContent(
             }
         }
 
-        if (state.isImporting) {
+        if (state.isImporting || state.isClearing) {
             item {
-                ImportProgressCard(processedCount = state.importingProcessedCount, isClearing = false)
+                ImportProgressCard(
+                    processedCount = state.importingProcessedCount,
+                    isClearing = state.isClearing
+                )
             }
         }
 
         state.errorMessage?.let { err ->
             item { ErrorBannerCard(message = err) }
+        }
+
+        item {
+            PrivacyAndCacheSettingsCard(
+                state = state,
+                isBusy = isBusy,
+                onToggleOfflineOnly = onToggleOfflineOnly,
+                onToggleOEmbedOptIn = onToggleOEmbedOptIn,
+                onClearArtworkCache = onClearArtworkCache
+            )
         }
     }
 }
@@ -910,101 +981,13 @@ private fun DataTabContent(
         }
 
         item {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = MaterialTheme.shapes.extraLarge,
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
-                )
-            ) {
-                Column(
-                    modifier = Modifier.padding(20.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Text(
-                        text = "プライバシー・外部通信設定",
-                        style = MaterialTheme.typography.titleMedium
-                    )
-                    Text(
-                        text = "初期状態はオフライン専用（外部通信ゼロ）です。アートワーク表示はオプトインをONにし、オフライン専用モードをOFFにした場合のみオンデマンドで取得し端末内キャッシュ（30日TTL）へ保存します。履歴内のIPアドレス・ユーザーID・再生日時・再生回数・検索語は送信しませんが、通信の性質上、閲覧対象の公開SpotifyカタログIDと端末の通常の接続元IPアドレス・User-Agent等が通信先（Spotify / CDN）へ伝わり、閲覧対象から嗜好を推測される可能性があります。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "オフライン専用モード",
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Text(
-                                text = "ONの間は新規の外部通信とSpotify外部アプリ／Webへの遷移を停止します（許可済みキャッシュ表示はオフラインのまま利用可能）",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Switch(
-                            checked = state.privacySettings.offlineOnlyMode,
-                            onCheckedChange = onToggleOfflineOnly
-                        )
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Spotify oEmbed アートワーク取得（オプトイン）",
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Text(
-                                text = if (state.privacySettings.offlineOnlyMode) {
-                                    "オフライン専用モードONのため新規取得は停止中です（既存の許可済みキャッシュのみ表示）"
-                                } else {
-                                    "詳細画面表示時に公開SpotifyカタログIDのみ送信します（接続元IP等は通常のHTTPS通信として通信先に伝わります）"
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Switch(
-                            checked = state.privacySettings.oEmbedArtworkOptIn,
-                            onCheckedChange = onToggleOEmbedOptIn
-                        )
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "ローカルキャッシュ: ${state.artworkCacheCount} 件",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        OutlinedButton(
-                            enabled = state.artworkCacheCount > 0 && !isBusy,
-                            onClick = onClearArtworkCache,
-                            shape = RoundedCornerShape(50)
-                        ) {
-                            Text("キャッシュを削除")
-                        }
-                    }
-                    state.artworkCacheErrorMessage?.let { cacheErr ->
-                        Text(
-                            text = cacheErr,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error
-                        )
-                    }
-                }
-            }
+            PrivacyAndCacheSettingsCard(
+                state = state,
+                isBusy = isBusy,
+                onToggleOfflineOnly = onToggleOfflineOnly,
+                onToggleOEmbedOptIn = onToggleOEmbedOptIn,
+                onClearArtworkCache = onClearArtworkCache
+            )
         }
 
         if (state.isImporting || state.isClearing) {
@@ -1085,6 +1068,126 @@ private fun DataTabContent(
         }
 
         item { Spacer(modifier = Modifier.height(12.dp)) }
+    }
+}
+
+@Composable
+private fun PrivacyAndCacheSettingsCard(
+    state: MainUiState,
+    isBusy: Boolean,
+    onToggleOfflineOnly: (Boolean) -> Unit,
+    onToggleOEmbedOptIn: (Boolean) -> Unit,
+    onClearArtworkCache: () -> Unit
+) {
+    val cacheSummaryText = when {
+        state.artworkCacheListingFailed ->
+            "ローカルキャッシュ: 表示可能 ${state.artworkCacheCount} 件 / 残存ファイル状態を確認できませんでした"
+        state.artworkResidualFileCount > state.artworkCacheCount ->
+            "ローカルキャッシュ: 表示可能 ${state.artworkCacheCount} 件（ディスク残存ファイル: ${state.artworkResidualFileCount} 件）"
+        else ->
+            "ローカルキャッシュ: ${state.artworkCacheCount} 件"
+    }
+    val clearButtonLabel = if (state.artworkCacheErrorMessage != null || state.artworkCacheListingFailed) {
+        "キャッシュを再削除"
+    } else {
+        "キャッシュを削除"
+    }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.extraLarge,
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+        )
+    ) {
+        Column(
+            modifier = Modifier.padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                text = "プライバシー・外部通信設定",
+                style = MaterialTheme.typography.titleMedium
+            )
+            Text(
+                text = "初期状態はオフライン専用（外部通信ゼロ）です。アートワーク表示はオプトインをONにし、オフライン専用モードをOFFにした場合のみオンデマンドで取得し端末内キャッシュ（30日TTL）へ保存します。履歴内のIPアドレス・ユーザーID・再生日時・再生回数・検索語は送信しませんが、通信の性質上、閲覧対象の公開SpotifyカタログIDと端末の通常の接続元IPアドレス・User-Agent等が通信先（Spotify / CDN）へ伝わり、閲覧対象から嗜好を推測される可能性があります。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "オフライン専用モード",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "ONの間は新規の外部通信とSpotify外部アプリ／Webへの遷移を停止します（許可済みキャッシュ表示はオフラインのまま利用可能）",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = state.privacySettings.offlineOnlyMode,
+                    onCheckedChange = onToggleOfflineOnly
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Spotify oEmbed アートワーク取得（オプトイン）",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = if (state.privacySettings.offlineOnlyMode) {
+                            "オフライン専用モードONのため新規取得は停止中です（既存の許可済みキャッシュのみ表示）"
+                        } else {
+                            "詳細画面表示時に公開SpotifyカタログIDのみ送信します（接続元IP等は通常のHTTPS通信として通信先に伝わります）"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = state.privacySettings.oEmbedArtworkOptIn,
+                    onCheckedChange = onToggleOEmbedOptIn
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = cacheSummaryText,
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedButton(
+                    enabled = state.hasClearableArtworkCache && !isBusy,
+                    onClick = onClearArtworkCache,
+                    shape = RoundedCornerShape(50)
+                ) {
+                    Text(clearButtonLabel)
+                }
+            }
+            state.artworkCacheErrorMessage?.let { cacheErr ->
+                Text(
+                    text = cacheErr,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
+        }
     }
 }
 

@@ -40,6 +40,10 @@ import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -383,4 +387,195 @@ class MainViewModelRoomTest {
             cacheDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun viewModel_andScreenBranch_keepPrivacyAndCacheRetryAccessibleAtZeroRecords_afterPartialClearFailure() =
+        runBlocking(Dispatchers.Default) {
+            val json = """
+                [
+                  {
+                    "ts": "2025-05-01T10:00:00Z",
+                    "platform": "android",
+                    "ms_played": 200000,
+                    "master_metadata_track_name": "Retry Song",
+                    "master_metadata_album_artist_name": "Retry Artist",
+                    "master_metadata_album_album_name": "Retry Album",
+                    "spotify_track_uri": "spotify:track:7uLU6hMCjMI75M1A2tKUQF",
+                    "skipped": false
+                  }
+                ]
+            """.trimIndent()
+            val zipBytes = buildZip(
+                mapOf("Spotify Extended Streaming History/Streaming_History_Audio_2025_0.json" to json.toByteArray(StandardCharsets.UTF_8))
+            )
+
+            val fakeClient = object : OEmbedNetworkClient {
+                override suspend fun fetchOEmbedJson(oEmbedUrl: String): String =
+                    """{"title":"Retry Song","thumbnail_url":"https://i.scdn.co/image/retrysong"}"""
+                override suspend fun fetchImageBytes(imageUrl: String): ByteArray = createSyntheticPngBytes()
+            }
+            val allowDelete = AtomicBoolean(false)
+            val cacheDir = File(application.cacheDir, "vm_retry_route_${System.nanoTime()}").apply { mkdirs() }
+            val prefs = PrivacyPreferences(application).apply { resetToDefaults() }
+            val artworkRepo = OEmbedArtworkRepository(
+                baseCacheDir = cacheDir,
+                networkClient = fakeClient,
+                fileDeleter = { file -> if (allowDelete.get()) file.delete() else false }
+            )
+            val vm = MainViewModel(application, repository, prefs, artworkRepo)
+
+            try {
+                // At 0 records & 0 batches, Onboarding must still expose privacy & cache controls
+                val emptyState = withTimeout(5_000L) { vm.uiState.first { !it.hasAnyRecords && !it.hasImportBatches } }
+                val emptyBranch = resolveMainScreenBranch(emptyState, MainTab.OVERVIEW)
+                assertEquals(MainScreenSurface.ONBOARDING, emptyBranch.surface)
+                assertTrue(emptyBranch.showsPrivacyAndCacheControls)
+                assertFalse(emptyBranch.showsArtworkCacheError)
+                assertFalse(emptyBranch.canInvokeClearArtworkCache)
+
+                // Import & cache artwork
+                repository.importFromStream(ByteArrayInputStream(zipBytes), "retry_route.zip", isZip = true)
+                val loaded = withTimeout(5_000L) { vm.uiState.first { it.hasAnyRecords && it.topArtists.isNotEmpty() } }
+                vm.openDeepDive(DeepDiveTarget.Artist(loaded.topArtists.first().key, loaded.topArtists.first().title))
+                val dive = withTimeout(5_000L) { vm.uiState.first { it.deepDiveReport != null } }
+                vm.setOfflineOnlyMode(false)
+                vm.setOEmbedArtworkOptIn(true)
+                vm.requestArtworkForUri(dive.deepDiveReport?.primarySpotifyUri)
+                withTimeout(5_000L) { vm.uiState.first { it.artworkCacheCount == 1 } }
+
+                // clearAllData: Room DB succeeds (0 records / 0 batches), disk cache delete fails
+                vm.clearAllData()
+                val partialFail = withTimeout(5_000L) {
+                    vm.uiState.first {
+                        !it.isClearing && !it.hasAnyRecords && !it.hasImportBatches && it.artworkCacheErrorMessage != null
+                    }
+                }
+                assertNull(partialFail.errorMessage)
+                assertNotNull(partialFail.artworkCacheErrorMessage)
+                assertEquals(1, partialFail.artworkResidualFileCount)
+                assertTrue(partialFail.hasClearableArtworkCache)
+
+                // Screen branching at 0 records MUST expose error & retry delete button
+                val partialFailBranch = resolveMainScreenBranch(partialFail, MainTab.OVERVIEW)
+                assertEquals(MainScreenSurface.ONBOARDING, partialFailBranch.surface)
+                assertTrue(partialFailBranch.showsPrivacyAndCacheControls)
+                assertTrue(partialFailBranch.showsArtworkCacheError)
+                assertTrue(partialFailBranch.canInvokeClearArtworkCache)
+                assertTrue(partialFailBranch.canInvokeImport)
+
+                // Retry deletion succeeds -> error clears and retry button disables cleanly
+                allowDelete.set(true)
+                vm.clearArtworkCache()
+                val afterRetry = withTimeout(5_000L) {
+                    vm.uiState.first {
+                        !it.isClearingArtworkCache && it.artworkCacheErrorMessage == null && it.artworkResidualFileCount == 0
+                    }
+                }
+                assertEquals(0, afterRetry.artworkCacheCount)
+                assertFalse(afterRetry.hasClearableArtworkCache)
+                val afterRetryBranch = resolveMainScreenBranch(afterRetry, MainTab.OVERVIEW)
+                assertFalse(afterRetryBranch.showsArtworkCacheError)
+                assertFalse(afterRetryBranch.canInvokeClearArtworkCache)
+            } finally {
+                prefs.resetToDefaults()
+                cacheDir.deleteRecursively()
+            }
+        }
+
+    @Test
+    fun viewModel_clearAllData_holdsIsClearingAndBlocksConcurrentActionsUntilCacheClearCompletes() =
+        runBlocking(Dispatchers.Default) {
+            val json = """
+                [
+                  {
+                    "ts": "2025-06-01T10:00:00Z",
+                    "platform": "android",
+                    "ms_played": 200000,
+                    "master_metadata_track_name": "Mutex Song",
+                    "master_metadata_album_artist_name": "Mutex Artist",
+                    "master_metadata_album_album_name": "Mutex Album",
+                    "spotify_track_uri": "spotify:track:8uLU6hMCjMI75M1A2tKUQG",
+                    "skipped": false
+                  }
+                ]
+            """.trimIndent()
+            val zipBytes = buildZip(
+                mapOf("Spotify Extended Streaming History/Streaming_History_Audio_2025_0.json" to json.toByteArray(StandardCharsets.UTF_8))
+            )
+            repository.importFromStream(ByteArrayInputStream(zipBytes), "clear_excl.zip", isZip = true)
+
+            val networkCalls = AtomicInteger(0)
+            val fakeClient = object : OEmbedNetworkClient {
+                override suspend fun fetchOEmbedJson(oEmbedUrl: String): String {
+                    networkCalls.incrementAndGet()
+                    return """{"title":"Mutex Song","thumbnail_url":"https://i.scdn.co/image/mutexsong"}"""
+                }
+                override suspend fun fetchImageBytes(imageUrl: String): ByteArray {
+                    networkCalls.incrementAndGet()
+                    return createSyntheticPngBytes()
+                }
+            }
+            val deleteEntered = CountDownLatch(1)
+            val releaseDelete = CountDownLatch(1)
+            val blockDelete = AtomicBoolean(false)
+            val cacheDir = File(application.cacheDir, "vm_clear_excl_${System.nanoTime()}").apply { mkdirs() }
+            val prefs = PrivacyPreferences(application).apply { resetToDefaults() }
+            val artworkRepo = OEmbedArtworkRepository(
+                baseCacheDir = cacheDir,
+                networkClient = fakeClient,
+                fileDeleter = { file ->
+                    if (blockDelete.get()) {
+                        deleteEntered.countDown()
+                        releaseDelete.await(10, TimeUnit.SECONDS)
+                    }
+                    file.delete()
+                }
+            )
+            val vm = MainViewModel(application, repository, prefs, artworkRepo)
+
+            try {
+                val loaded = withTimeout(5_000L) { vm.uiState.first { it.hasAnyRecords && it.topArtists.isNotEmpty() } }
+                vm.openDeepDive(DeepDiveTarget.Artist(loaded.topArtists.first().key, loaded.topArtists.first().title))
+                val dive = withTimeout(5_000L) { vm.uiState.first { it.deepDiveReport != null } }
+                vm.setOfflineOnlyMode(false)
+                vm.setOEmbedArtworkOptIn(true)
+                vm.requestArtworkForUri(dive.deepDiveReport?.primarySpotifyUri)
+                withTimeout(5_000L) { vm.uiState.first { it.artworkCacheCount == 1 } }
+                val callsBeforeClear = networkCalls.get()
+
+                // Start clearAllData with disk cache deletion blocked
+                blockDelete.set(true)
+                vm.clearAllData()
+                assertTrue("Expected cache clear to start after DB clear", deleteEntered.await(5, TimeUnit.SECONDS))
+
+                // Even after Room DB is already empty, isClearing MUST remain true until cache clear finishes
+                val midClearState = withTimeout(5_000L) {
+                    vm.uiState.first { !it.hasAnyRecords && !it.hasImportBatches && it.isClearing }
+                }
+                assertTrue(midClearState.isClearing)
+                assertTrue(midClearState.isBusy)
+
+                val midBranch = resolveMainScreenBranch(midClearState, MainTab.OVERVIEW)
+                assertFalse(midBranch.canInvokeImport)
+                assertFalse(midBranch.canInvokeClearArtworkCache)
+
+                // Concurrent artwork request and cache clear during isClearing must be ignored
+                vm.requestArtworkForUri("spotify:track:8uLU6hMCjMI75M1A2tKUQG")
+                vm.clearArtworkCache()
+                assertEquals(callsBeforeClear, networkCalls.get())
+
+                // Release cache deletion -> isClearing completes cleanly
+                releaseDelete.countDown()
+                val finished = withTimeout(5_000L) {
+                    vm.uiState.first { !it.isClearing && !it.isBusy && it.artworkCacheCount == 0 }
+                }
+                assertFalse(finished.isClearing)
+                assertNull(finished.artworkCacheErrorMessage)
+                assertTrue(resolveMainScreenBranch(finished, MainTab.OVERVIEW).canInvokeImport)
+            } finally {
+                releaseDelete.countDown()
+                prefs.resetToDefaults()
+                cacheDir.deleteRecursively()
+            }
+        }
 }
