@@ -1,0 +1,3 @@
+<resources>
+    <style name="Theme.SpinLog" parent="android:Theme.Material.NoActionBar" />
+</resources>
