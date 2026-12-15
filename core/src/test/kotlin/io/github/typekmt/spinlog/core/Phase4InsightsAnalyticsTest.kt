@@ -189,4 +189,87 @@ class Phase4InsightsAnalyticsTest {
         assertTrue(insights.lowSkipFavorites.isEmpty())
         assertNotNull(insights.effectiveFilter)
     }
+
+    @Test
+    fun computeInsights_rediscovery_excludesTrackWithRecentShortPlay() {
+        val utc = ZoneId.of("UTC")
+        val records = listOf(
+            // Track A: 4 full plays in Jan 2025, PLUS a 10s short play on 2025-09-20 (within 90d of 2025-10-01)
+            // Must NOT be flagged as unplayed for >= 90 days!
+            record("s1", "2025-01-01T10:00:00Z", msPlayed = 200_000L, track = "Short Replayed", uri = "spotify:track:shortrep1111111111111"),
+            record("s2", "2025-01-02T10:00:00Z", msPlayed = 200_000L, track = "Short Replayed", uri = "spotify:track:shortrep1111111111111"),
+            record("s3", "2025-01-03T10:00:00Z", msPlayed = 200_000L, track = "Short Replayed", uri = "spotify:track:shortrep1111111111111"),
+            record("s4", "2025-01-04T10:00:00Z", msPlayed = 200_000L, track = "Short Replayed", uri = "spotify:track:shortrep1111111111111"),
+            record("s5", "2025-09-20T10:00:00Z", msPlayed = 10_000L, track = "Short Replayed", uri = "spotify:track:shortrep1111111111111"),
+            // Track B: 4 full plays in Jan 2025, NO recent play at all -> MUST appear
+            record("k1", "2025-01-01T11:00:00Z", msPlayed = 200_000L, track = "Truly Dormant", uri = "spotify:track:dormant11111111111111"),
+            record("k2", "2025-01-02T11:00:00Z", msPlayed = 200_000L, track = "Truly Dormant", uri = "spotify:track:dormant11111111111111"),
+            record("k3", "2025-01-03T11:00:00Z", msPlayed = 200_000L, track = "Truly Dormant", uri = "spotify:track:dormant11111111111111"),
+            record("k4", "2025-01-04T11:00:00Z", msPlayed = 200_000L, track = "Truly Dormant", uri = "spotify:track:dormant11111111111111"),
+            // Archive latest anchor
+            record("anc", "2025-10-01T12:00:00Z", msPlayed = 180_000L, track = "Anchor", uri = "spotify:track:anchor999999999999999")
+        )
+
+        val insights = SpinLogAnalytics.computeInsights(
+            records = records,
+            baseFilter = AnalyticsFilter(minMsPlayed = 30_000L, zoneId = utc),
+            periodSelection = PeriodSelection.Last30Days,
+            rediscoveryGapDays = 90,
+            minPlaysForRediscovery = 3
+        )
+
+        assertEquals(1, insights.rediscoveryTracks.size)
+        assertEquals("Truly Dormant", insights.rediscoveryTracks.single().title)
+    }
+
+    @Test
+    fun computeInsights_lowSkipFavorites_countsShortSkipsAndExcludesNullFlags() {
+        val utc = ZoneId.of("UTC")
+        val records = buildList {
+            // Track A: 5 full plays (skipped=false) + 5 short 10s skips (skipped=true) + 3 null skips
+            // Even with default minMsPlayed=30_000L, short skips MUST be counted -> skipRate = 5/10 = 0.5
+            repeat(5) { i ->
+                add(record("af$i", "2025-05-0${i + 1}T10:00:00Z", msPlayed = 200_000L, track = "Short Skipped Track", uri = "spotify:track:shskip111111111111111", skipped = false))
+            }
+            repeat(5) { i ->
+                add(record("as$i", "2025-05-1${i + 1}T10:00:00Z", msPlayed = 10_000L, track = "Short Skipped Track", uri = "spotify:track:shskip111111111111111", skipped = true))
+            }
+            repeat(3) { i ->
+                add(record("an$i", "2025-05-2${i + 1}T10:00:00Z", msPlayed = 180_000L, track = "Short Skipped Track", uri = "spotify:track:shskip111111111111111", skipped = null))
+            }
+
+            // Track B: 5 full plays (skipped=false) + 2 null skips -> knownSkipCount=5, skipRate=0.0
+            repeat(5) { i ->
+                add(record("bf$i", "2025-05-0${i + 1}T11:00:00Z", msPlayed = 200_000L, track = "True Low Skip", uri = "spotify:track:truelo111111111111111", skipped = false))
+            }
+            repeat(2) { i ->
+                add(record("bn$i", "2025-05-2${i + 1}T11:00:00Z", msPlayed = 200_000L, track = "True Low Skip", uri = "spotify:track:truelo111111111111111", skipped = null))
+            }
+
+            // Track C: 4 known (skipped=false) + 4 null -> knownSkipCount=4 < 5 -> excluded
+            repeat(4) { i ->
+                add(record("cf$i", "2025-05-0${i + 1}T12:00:00Z", msPlayed = 200_000L, track = "Mixed Below Min", uri = "spotify:track:mixbel111111111111111", skipped = false))
+            }
+            repeat(4) { i ->
+                add(record("cn$i", "2025-05-1${i + 1}T12:00:00Z", msPlayed = 200_000L, track = "Mixed Below Min", uri = "spotify:track:mixbel111111111111111", skipped = null))
+            }
+        }
+
+        val insights = SpinLogAnalytics.computeInsights(
+            records = records,
+            baseFilter = AnalyticsFilter(minMsPlayed = 30_000L, zoneId = utc),
+            periodSelection = PeriodSelection.AllTime,
+            minPlaysForLowSkip = 5
+        )
+
+        assertEquals(2, insights.lowSkipFavorites.size)
+        assertEquals("True Low Skip", insights.lowSkipFavorites[0].title)
+        assertEquals(0.0, insights.lowSkipFavorites[0].skipRate, 1e-6)
+        assertEquals(5, insights.lowSkipFavorites[0].knownSkipCount)
+
+        assertEquals("Short Skipped Track", insights.lowSkipFavorites[1].title)
+        assertEquals(0.5, insights.lowSkipFavorites[1].skipRate, 1e-6)
+        assertEquals(5, insights.lowSkipFavorites[1].skipCount)
+        assertEquals(10, insights.lowSkipFavorites[1].knownSkipCount)
+    }
 }

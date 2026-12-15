@@ -676,7 +676,10 @@ object SpinLogAnalytics {
         val nightOwlShare = if (totalScopedMs > 0L) nightOwlMs.toDouble() / totalScopedMs.toDouble() else null
         val morningShare = if (totalScopedMs > 0L) morningMs.toDouble() / totalScopedMs.toDouble() else null
 
-        // Rediscovery tracks: evaluated across full media/duration-filtered archive anchored to archiveLatestEpochMs
+        // Rediscovery tracks:
+        // - Candidate favorites are selected from the full media/duration-filtered archive.
+        // - Last played timestamp is computed from ALL plays of matching media types (including short plays)
+        //   so a recent brief play correctly disqualifies a track from being marked unplayed for >= gapDays.
         val safeGapDays = rediscoveryGapDays.coerceAtLeast(1)
         val safeMinRediscoveryPlays = minPlaysForRediscovery.coerceAtLeast(1)
         val archiveLatest = scope.archiveLatestEpochMs
@@ -685,6 +688,20 @@ object SpinLogAnalytics {
         } else {
             val fullArchiveFilter = baseFilter.copy(startEpochMs = null, endEpochMs = null)
             val archiveFiltered = filterRecords(records, fullArchiveFilter)
+            val fullArchiveMediaAllDurationsFilter = baseFilter.copy(
+                minMsPlayed = 0L,
+                startEpochMs = null,
+                endEpochMs = null
+            )
+            val lastPlayedAcrossAllDurations = HashMap<String, Long>()
+            for (r in filterRecords(records, fullArchiveMediaAllDurationsFilter)) {
+                val key = r.stableItemKey
+                val prev = lastPlayedAcrossAllDurations[key]
+                if (prev == null || r.playedAtEpochMs > prev) {
+                    lastPlayedAcrossAllDurations[key] = r.playedAtEpochMs
+                }
+            }
+
             val latestDate = Instant.ofEpochMilli(archiveLatest).atZone(zoneId).toLocalDate()
             val cutoffEpochMs = Instant.ofEpochMilli(archiveLatest)
                 .atZone(zoneId)
@@ -695,7 +712,7 @@ object SpinLogAnalytics {
             archiveFiltered.groupBy { it.stableItemKey }
                 .mapNotNull { (key, group) ->
                     if (group.size < safeMinRediscoveryPlays) return@mapNotNull null
-                    val lastPlayed = group.maxOf { it.playedAtEpochMs }
+                    val lastPlayed = lastPlayedAcrossAllDurations[key] ?: group.maxOf { it.playedAtEpochMs }
                     if (lastPlayed > cutoffEpochMs) return@mapNotNull null
                     val lastDate = Instant.ofEpochMilli(lastPlayed).atZone(zoneId).toLocalDate()
                     val daysSince = ChronoUnit.DAYS.between(lastDate, latestDate).toInt().coerceAtLeast(safeGapDays)
@@ -725,9 +742,12 @@ object SpinLogAnalytics {
                 .take(rediscoveryLimit.coerceAtLeast(1))
         }
 
-        // Low-skip favorites: evaluated within scoped period/filter using ONLY known skip flags
+        // Low-skip favorites: evaluated within selected period and media filters WITHOUT minMsPlayed
+        // so short skips are counted accurately, using ONLY known skip flags (`skipped != null`).
         val safeMinLowSkip = minPlaysForLowSkip.coerceAtLeast(1)
-        val lowSkipFavorites = scoped.groupBy { it.stableItemKey }
+        val lowSkipFilter = scope.effectiveFilter.copy(minMsPlayed = 0L)
+        val lowSkipScoped = filterRecords(records, lowSkipFilter)
+        val lowSkipFavorites = lowSkipScoped.groupBy { it.stableItemKey }
             .mapNotNull { (key, group) ->
                 var knownSkips = 0
                 var skips = 0

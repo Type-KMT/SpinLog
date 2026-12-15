@@ -58,6 +58,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.typekmt.spinlog.core.model.DeepDiveTarget
+import io.github.typekmt.spinlog.core.model.PeriodSelection
 import io.github.typekmt.spinlog.core.model.RankingCategory
 import io.github.typekmt.spinlog.core.model.RankingSortMetric
 import io.github.typekmt.spinlog.ui.components.DeepDiveContent
@@ -156,6 +157,7 @@ fun MainScreen(viewModel: MainViewModel) {
     var selectedTab by rememberSaveable { mutableStateOf(MainTab.OVERVIEW) }
     var trendGranularity by rememberSaveable { mutableStateOf(TrendGranularity.MONTHLY) }
     var showResetDialog by remember { mutableStateOf(false) }
+    var showWrappedExportDialog by remember { mutableStateOf(false) }
     val isBusy = state.isBusy
     val branch = resolveMainScreenBranch(state, selectedTab)
 
@@ -188,8 +190,10 @@ fun MainScreen(viewModel: MainViewModel) {
         }
     }
 
-    val launchWrappedExport = {
-        wrappedExportLauncher.launch("spinlog_wrapped.png")
+    val requestWrappedExport = {
+        if (!state.isBusy) {
+            showWrappedExportDialog = true
+        }
     }
 
     val activeDeepDive = state.deepDiveReport
@@ -312,7 +316,7 @@ fun MainScreen(viewModel: MainViewModel) {
                                 selectedTab = MainTab.RANKINGS
                             },
                             onOpenTrends = { selectedTab = MainTab.TRENDS },
-                            onExportWrapped = launchWrappedExport,
+                            onExportWrapped = requestWrappedExport,
                             modifier = Modifier
                                 .fillMaxSize()
                                 .padding(innerPadding)
@@ -400,11 +404,41 @@ fun MainScreen(viewModel: MainViewModel) {
         }
     }
 
+    if (showWrappedExportDialog) {
+        AlertDialog(
+            onDismissRequest = { showWrappedExportDialog = false },
+            title = { Text("Wrapped PNG を書き出す前に") },
+            text = {
+                Text(
+                    "画像は端末内だけでローカル生成され、SpinLog 自身は外部通信を行いません（オフライン専用モードの契約は維持されます）。\n\n" +
+                        "・画像には曲名・アーティスト名・聴取統計が含まれます（IPアドレスやアカウントIDは含まれません）。\n" +
+                        "・次の保存先選択（SAF）で Google Drive などのクラウド対応保存先を選ぶと、選択先プロバイダによりクラウド同期される場合があります。\n" +
+                        "・厳密な端末内保存を希望する場合は、端末内ローカルフォルダ（ダウンロード等）を選択してください。"
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showWrappedExportDialog = false
+                        wrappedExportLauncher.launch("spinlog_wrapped.png")
+                    }
+                ) {
+                    Text("保存先を選択")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showWrappedExportDialog = false }) {
+                    Text("キャンセル")
+                }
+            }
+        )
+    }
+
     if (showResetDialog) {
         AlertDialog(
             onDismissRequest = { showResetDialog = false },
             title = { Text("取り込みデータを初期化しますか？") },
-            text = { Text("端末内DBに保存された再生履歴および取り込み履歴をすべて削除します。元のZIPファイルは削除されません。") },
+            text = { Text("端末内DBに保存された再生履歴・取り込み履歴およびアートワークキャッシュをすべて削除します。元のZIPファイルや、すでにユーザーが書き出し保存したWrapped PNG画像は削除されません。") },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -618,7 +652,7 @@ private fun OverviewTabContent(
                             color = MaterialTheme.colorScheme.onSecondaryContainer
                         )
                         Text(
-                            text = "選択中の期間のサマリーと Top 5 を端末内だけで PNG 画像として書き出します（外部送信・個人情報なし）。",
+                            text = "選択中の期間のサマリーと Top 5（曲名・アーティスト名・聴取統計）を端末内だけで PNG 生成します。アプリ自身は外部送信しませんが、クラウド対応の保存先を選ぶと同期され得るため、厳密な端末内保存はローカル保存先をご利用ください。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f)
                         )
@@ -870,7 +904,9 @@ private fun TrendsTabContent(
             item {
                 RediscoveryCard(
                     insights = insights,
-                    onOpenDeepDive = viewModel::openDeepDive
+                    onOpenDeepDive = { target ->
+                        viewModel.openDeepDive(target, PeriodSelection.AllTime)
+                    }
                 )
             }
             item {

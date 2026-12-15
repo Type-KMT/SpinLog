@@ -50,7 +50,8 @@ fun ListeningClockCard(
     insights: ListeningInsightsReport,
     modifier: Modifier = Modifier
 ) {
-    val maxMs = insights.hourlyBuckets.maxOfOrNull { it.totalMsPlayed }?.coerceAtLeast(1L) ?: 1L
+    val rawMaxMs = insights.hourlyBuckets.maxOfOrNull { it.totalMsPlayed } ?: 0L
+    val maxMs = rawMaxMs.coerceAtLeast(1L)
     val barColor = MaterialTheme.colorScheme.primary
     val trackColor = MaterialTheme.colorScheme.surfaceVariant
     val peakColor = MaterialTheme.colorScheme.tertiary
@@ -71,12 +72,29 @@ fun ListeningClockCard(
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold
             )
-            val peakCaption = insights.peakHour?.let { h ->
-                String.format(Locale.US, "ピーク時間帯: %02d:00–%02d:59", h, h)
-            } ?: "対象期間の再生データがありません"
+            val peakCaption = when {
+                insights.peakHour == null -> "対象期間の再生データがありません"
+                rawMaxMs <= 0L -> String.format(
+                    Locale.US,
+                    "ピーク時間帯: %02d:00–%02d:59（再生時間0分のため再生回数基準）",
+                    insights.peakHour,
+                    insights.peakHour
+                )
+                else -> String.format(
+                    Locale.US,
+                    "ピーク時間帯: %02d:00–%02d:59（再生時間基準）",
+                    insights.peakHour,
+                    insights.peakHour
+                )
+            }
             Text(
                 text = peakCaption,
                 style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                text = "※ 各再生履歴の記録時刻が属する時間帯へ再生時間を割り当てて集計しています（実時間帯への分割集計ではありません）。",
+                style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
@@ -189,7 +207,8 @@ fun WeekdayHourHeatmapCard(
     insights: ListeningInsightsReport,
     modifier: Modifier = Modifier
 ) {
-    val maxCellMs = insights.maxHeatmapCellMsPlayed.coerceAtLeast(1L)
+    val rawMaxCellMs = insights.maxHeatmapCellMsPlayed
+    val maxCellMs = rawMaxCellMs.coerceAtLeast(1L)
     val baseColor = MaterialTheme.colorScheme.primary
     val emptyColor = MaterialTheme.colorScheme.surfaceVariant
     val cellLookup = insights.weekdayHourMatrix.associateBy { it.dayOfWeekIso to it.hour }
@@ -211,11 +230,22 @@ fun WeekdayHourHeatmapCard(
                 fontWeight = FontWeight.Bold
             )
             val peakDayLabel = insights.peakWeekdayIso?.let { iso ->
-                WEEKDAY_SHORT_JA.getOrNull(iso - 1)?.let { "最多曜日: ${it}曜日" }
+                WEEKDAY_SHORT_JA.getOrNull(iso - 1)?.let { day ->
+                    if (rawMaxCellMs <= 0L) {
+                        "最多曜日: ${day}曜日（再生時間0分のため再生回数基準）"
+                    } else {
+                        "最多曜日: ${day}曜日（再生時間基準）"
+                    }
+                }
             } ?: "対象期間の再生データがありません"
             Text(
                 text = peakDayLabel,
                 style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                text = "※ 各再生履歴の記録時刻が属する曜日・時間帯へ再生時間を割り当てて集計しています（実時間帯への分割集計ではありません）。",
+                style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
@@ -282,6 +312,11 @@ fun RediscoveryCard(
     onOpenDeepDive: (DeepDiveTarget) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val durationLabel = if (insights.effectiveFilter.minMsPlayed > 0L) {
+        "${insights.effectiveFilter.minMsPlayed / 1000L}秒以上"
+    } else {
+        "再生時間制限なし"
+    }
     Card(
         modifier = modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.extraLarge,
@@ -299,7 +334,7 @@ fun RediscoveryCard(
                 fontWeight = FontWeight.Bold
             )
             Text(
-                text = "アーカイブ最新日時基準で ${insights.rediscoveryGapDays} 日以上再生していない、よく聴いた楽曲です。",
+                text = "全期間対象（選択中の期間に関わらずアーカイブ全期間で算出）：アーカイブ最新日時基準で ${insights.rediscoveryGapDays} 日以上再生していない、よく聴いた楽曲です。候補選定には現在のフィルタ（$durationLabel・対象メディア）を適用し、最終再生日時は短時間再生を含む対象メディア全履歴から算出します。タップ時は全期間の詳細を表示し、戻ると元の期間選択を維持します。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -373,6 +408,11 @@ fun LowSkipFavoritesCard(
     onOpenDeepDive: (DeepDiveTarget) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val detailFilterNote = if (insights.effectiveFilter.minMsPlayed > 0L) {
+        "（詳細画面では現在設定中の ${insights.effectiveFilter.minMsPlayed / 1000L} 秒以上フィルタが適用されるため、件数やスキップ率が異なる場合があります）"
+    } else {
+        ""
+    }
     Card(
         modifier = modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.extraLarge,
@@ -390,7 +430,7 @@ fun LowSkipFavoritesCard(
                 fontWeight = FontWeight.Bold
             )
             Text(
-                text = "スキップ判定が記録されている再生が ${insights.minPlaysForLowSkip} 回以上の楽曲から、スキップ率が低い順に表示します。",
+                text = "選択中の期間・対象メディアから、短時間スキップを正しく計上するため最小再生時間フィルタを除外し、スキップ判定が記録されている再生（null除外）が ${insights.minPlaysForLowSkip} 件以上の楽曲をスキップ率が低い順に表示します。$detailFilterNote",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

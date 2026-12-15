@@ -10,11 +10,16 @@ import android.graphics.Shader
 import android.graphics.Typeface
 import io.github.typekmt.spinlog.core.model.DeviceFamily
 import io.github.typekmt.spinlog.core.model.PeriodSelection
+import io.github.typekmt.spinlog.core.model.RankingSortMetric
 import io.github.typekmt.spinlog.ui.MainUiState
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.io.OutputStream
+import java.time.Instant
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 data class WrappedRankEntry(
@@ -25,6 +30,7 @@ data class WrappedRankEntry(
 /**
  * Strictly sanitized summary snapshot for local Wrapped PNG rendering.
  * Never contains IP addresses, usernames, file paths, or raw play timestamps.
+ * Contains song/artist titles and aggregated listening statistics.
  */
 data class WrappedCardData(
     val periodTitle: String,
@@ -37,8 +43,19 @@ data class WrappedCardData(
     val peakWeekdayText: String?,
     val topDeviceText: String?,
     val topArtists: List<WrappedRankEntry>,
-    val topTracks: List<WrappedRankEntry>
+    val topTracks: List<WrappedRankEntry>,
+    val periodRangeText: String? = null
 )
+
+internal class WrappedExportOpenException(
+    message: String,
+    cause: Throwable? = null
+) : IOException(message, cause)
+
+internal class WrappedExportRenderException(
+    message: String,
+    cause: Throwable? = null
+) : RuntimeException(message, cause)
 
 /**
  * 100% local, zero-network Android Canvas renderer for SpinLog Wrapped share PNGs.
@@ -47,9 +64,20 @@ object WrappedImageRenderer {
 
     const val IMAGE_WIDTH: Int = 1080
     const val IMAGE_HEIGHT: Int = 1350
+    internal const val PAGE_PADDING: Float = 64f
+    internal const val COLUMN_GAP: Float = 24f
+    internal const val RANK_COLUMN_WIDTH: Float = (IMAGE_WIDTH - PAGE_PADDING * 2f - COLUMN_GAP) / 2f
+    internal const val RANK_TEXT_START_OFFSET: Float = 68f
+    internal const val RANK_TEXT_END_PADDING: Float = 24f
+    internal const val RANK_TEXT_MAX_WIDTH: Float =
+        RANK_COLUMN_WIDTH - RANK_TEXT_START_OFFSET - RANK_TEXT_END_PADDING
+
+    private val DATE_FORMATTER: DateTimeFormatter =
+        DateTimeFormatter.ofPattern("yyyy/MM/dd", Locale.US)
 
     fun buildCardData(state: MainUiState): WrappedCardData? {
         val summary = state.summary ?: return null
+        val zoneId = state.filter.zoneId
         val periodTitle = when (val p = state.periodSelection) {
             PeriodSelection.AllTime -> "全期間"
             PeriodSelection.Last30Days -> "直近30日"
@@ -57,10 +85,43 @@ object WrappedImageRenderer {
             PeriodSelection.Last365Days -> "直近365日"
             is PeriodSelection.SpecificYear -> "${p.year}年"
         }
+        val periodRangeText = when (val p = state.periodSelection) {
+            PeriodSelection.Last30Days,
+            PeriodSelection.Last90Days,
+            PeriodSelection.Last365Days -> {
+                val start = state.filter.startEpochMs
+                val end = state.filter.endEpochMs ?: state.archiveLatestEpochMs
+                if (start != null && end != null) {
+                    val s = Instant.ofEpochMilli(start).atZone(zoneId).format(DATE_FORMATTER)
+                    val e = Instant.ofEpochMilli(end).atZone(zoneId).format(DATE_FORMATTER)
+                    "$s–$e（アーカイブ最新基準）"
+                } else {
+                    "アーカイブ最新基準"
+                }
+            }
+            PeriodSelection.AllTime -> {
+                val start = state.archiveEarliestEpochMs
+                val end = state.archiveLatestEpochMs
+                if (start != null && end != null) {
+                    val s = Instant.ofEpochMilli(start).atZone(zoneId).format(DATE_FORMATTER)
+                    val e = Instant.ofEpochMilli(end).atZone(zoneId).format(DATE_FORMATTER)
+                    "$s–$e（アーカイブ全期間）"
+                } else {
+                    null
+                }
+            }
+            is PeriodSelection.SpecificYear -> "${p.year}/01/01–${p.year}/12/31"
+        }
+
+        val sortLabel = when (state.rankingSortMetric) {
+            RankingSortMetric.BY_TIME -> "順位基準: 再生時間順"
+            RankingSortMetric.BY_PLAYS -> "順位基準: 再生回数順"
+        }
         val filterParts = buildList {
-            if (state.filter.minMsPlayed > 0L) add("30秒以上") else add("全再生")
+            if (state.filter.minMsPlayed > 0L) add("${state.filter.minMsPlayed / 1000L}秒以上") else add("全再生")
             if (state.filter.includePodcasts) add("ポッドキャスト含む")
             if (!state.filter.includeVideoTracks) add("動画除く")
+            add(sortLabel)
         }
         val peakHourText = state.insights?.peakHour?.let { h ->
             String.format(Locale.US, "%02d:00–%02d:59", h, h)
@@ -70,6 +131,7 @@ object WrappedImageRenderer {
 
         return WrappedCardData(
             periodTitle = periodTitle,
+            periodRangeText = periodRangeText,
             filterSummary = filterParts.joinToString(" ・ "),
             totalHoursText = String.format(Locale.US, "%.1f h", summary.totalHours),
             totalPlaysText = String.format(Locale.US, "%,d 回", summary.totalPlays),
@@ -123,26 +185,33 @@ object WrappedImageRenderer {
         canvas.drawCircle(140f, 1180f, 220f, glowPaint)
 
         // 2. Header
-        val pad = 64f
+        val pad = PAGE_PADDING
+        val fullContentWidth = IMAGE_WIDTH - pad * 2f
         val brandPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#1ED760")
-            textSize = 36f
+            textSize = 34f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         }
-        canvas.drawText("SPINLOG WRAPPED", pad, 108f, brandPaint)
+        canvas.drawText("SPINLOG WRAPPED", pad, 102f, brandPaint)
 
         val periodPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
-            textSize = 66f
+            textSize = 62f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         }
-        canvas.drawText(truncateText(data.periodTitle, 20), pad, 186f, periodPaint)
+        canvas.drawText(fitTextToWidth(data.periodTitle, periodPaint, fullContentWidth), pad, 174f, periodPaint)
 
         val subtitlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#A5C0B5")
-            textSize = 26f
+            textSize = 24f
         }
-        canvas.drawText(truncateText(data.filterSummary, 48), pad, 232f, subtitlePaint)
+        val rangeLine = data.periodRangeText?.takeIf { it.isNotBlank() }
+        if (rangeLine != null) {
+            canvas.drawText(fitTextToWidth(rangeLine, subtitlePaint, fullContentWidth), pad, 214f, subtitlePaint)
+            canvas.drawText(fitTextToWidth(data.filterSummary, subtitlePaint, fullContentWidth), pad, 248f, subtitlePaint)
+        } else {
+            canvas.drawText(fitTextToWidth(data.filterSummary, subtitlePaint, fullContentWidth), pad, 226f, subtitlePaint)
+        }
 
         // 3. Hero metrics 2x2 grid
         val cardPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -163,10 +232,10 @@ object WrappedImageRenderer {
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         }
 
-        val gap = 24f
-        val colWidth = (IMAGE_WIDTH - pad * 2f - gap) / 2f
-        val statCardHeight = 136f
-        val gridTop = 272f
+        val gap = COLUMN_GAP
+        val colWidth = RANK_COLUMN_WIDTH
+        val statCardHeight = 132f
+        val gridTop = 280f
 
         val stats = listOf(
             "合計再生時間" to data.totalHoursText,
@@ -182,13 +251,18 @@ object WrappedImageRenderer {
             val rect = RectF(left, top, left + colWidth, top + statCardHeight)
             canvas.drawRoundRect(rect, 28f, 28f, cardPaint)
             canvas.drawRoundRect(rect, 28f, 28f, cardStroke)
-            canvas.drawText(label, left + 28f, top + 46f, metricLabelPaint)
-            canvas.drawText(truncateText(value, 18), left + 28f, top + 104f, metricValuePaint)
+            canvas.drawText(label, left + 28f, top + 44f, metricLabelPaint)
+            canvas.drawText(
+                fitTextToWidth(value, metricValuePaint, colWidth - 56f),
+                left + 28f,
+                top + 100f,
+                metricValuePaint
+            )
         }
 
         // 4. Highlights strip (peak hour, peak weekday, top device)
         val stripTop = gridTop + 2 * statCardHeight + 2 * gap
-        val stripRect = RectF(pad, stripTop, IMAGE_WIDTH - pad, stripTop + 92f)
+        val stripRect = RectF(pad, stripTop, IMAGE_WIDTH - pad, stripTop + 88f)
         canvas.drawRoundRect(stripRect, 24f, 24f, cardPaint)
         val highlightParts = buildList {
             data.peakHourText?.let { add("ピーク時間帯: $it") }
@@ -202,14 +276,19 @@ object WrappedImageRenderer {
         }
         val stripPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#D8F5E3")
-            textSize = 25f
+            textSize = 24f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         }
-        canvas.drawText(truncateText(stripText, 54), pad + 28f, stripTop + 56f, stripPaint)
+        canvas.drawText(
+            fitTextToWidth(stripText, stripPaint, fullContentWidth - 56f),
+            pad + 28f,
+            stripTop + 54f,
+            stripPaint
+        )
 
         // 5. Top 5 Artists & Top 5 Tracks side-by-side cards
-        val rankTop = stripTop + 92f + 28f
-        val rankHeight = 528f
+        val rankTop = stripTop + 88f + 26f
+        val rankHeight = 524f
         drawRankingColumn(
             canvas = canvas,
             rect = RectF(pad, rankTop, pad + colWidth, rankTop + rankHeight),
@@ -230,10 +309,14 @@ object WrappedImageRenderer {
         // 6. Privacy-safe footer
         val footerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#7D998E")
-            textSize = 22f
+            textSize = 21f
         }
         canvas.drawText(
-            "Generated 100% locally on-device with SpinLog (no personal identifiers included)",
+            fitTextToWidth(
+                "Generated locally on-device with SpinLog (no IP or account ID included)",
+                footerPaint,
+                fullContentWidth
+            ),
             pad,
             IMAGE_HEIGHT - 44f,
             footerPaint
@@ -243,8 +326,10 @@ object WrappedImageRenderer {
     }
 
     suspend fun renderWrappedPng(data: WrappedCardData): ByteArray = withContext(Dispatchers.Default) {
+        ensureActive()
         val bitmap = renderWrappedBitmap(data)
         try {
+            ensureActive()
             val out = ByteArrayOutputStream()
             val ok = bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
             if (!ok) {
@@ -256,14 +341,66 @@ object WrappedImageRenderer {
         }
     }
 
+    /**
+     * Renders and writes PNG bytes into an already-opened [outputStream], guaranteeing
+     * [outputStream] is closed on all paths (success, render failure, write/flush/close failure,
+     * or coroutine cancellation).
+     */
     suspend fun exportWrappedPngToStream(
         data: WrappedCardData,
-        outputStream: OutputStream
+        outputStream: OutputStream,
+        renderer: suspend (WrappedCardData) -> ByteArray = ::renderWrappedPng
     ) = withContext(Dispatchers.IO) {
-        val bytes = renderWrappedPng(data)
         outputStream.use { stream ->
+            val bytes = try {
+                renderer(data)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                throw WrappedExportRenderException("Wrapped PNG rendering failed", e)
+            }
+            ensureActive()
             stream.write(bytes)
             stream.flush()
+        }
+    }
+
+    /**
+     * Renders PNG bytes BEFORE opening the destination stream on [Dispatchers.IO],
+     * guaranteeing no destination file is opened on render failure/cancellation and
+     * guaranteeing [OutputStream.close] on all post-open paths.
+     */
+    suspend fun exportWrappedPngWithOpener(
+        data: WrappedCardData,
+        openStream: () -> OutputStream?,
+        renderer: suspend (WrappedCardData) -> ByteArray = ::renderWrappedPng
+    ) {
+        val bytes = withContext(Dispatchers.Default) {
+            ensureActive()
+            try {
+                renderer(data)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                throw WrappedExportRenderException("Wrapped PNG rendering failed", e)
+            }
+        }
+
+        withContext(Dispatchers.IO) {
+            ensureActive()
+            val stream = try {
+                openStream()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                throw WrappedExportOpenException("Failed to open output stream", e)
+            } ?: throw WrappedExportOpenException("ContentResolver returned null OutputStream")
+
+            stream.use { s ->
+                ensureActive()
+                s.write(bytes)
+                s.flush()
+            }
         }
     }
 
@@ -283,7 +420,12 @@ object WrappedImageRenderer {
             textSize = 26f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         }
-        canvas.drawText(title, rect.left + 26f, rect.top + 48f, headerPaint)
+        canvas.drawText(
+            fitTextToWidth(title, headerPaint, rect.width() - 52f),
+            rect.left + 26f,
+            rect.top + 48f,
+            headerPaint
+        )
 
         if (entries.isEmpty()) {
             val emptyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -299,28 +441,84 @@ object WrappedImageRenderer {
             textSize = 28f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         }
-        val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
-            textSize = 26f
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-        }
-        val metricPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#A5C0B5")
-            textSize = 21f
-        }
+        val titlePaint = createRankingTitlePaint()
+        val metricPaint = createRankingMetricPaint()
+        val maxEntryWidth = (rect.width() - RANK_TEXT_START_OFFSET - RANK_TEXT_END_PADDING).coerceAtLeast(0f)
 
         var y = rect.top + 106f
         entries.take(5).forEachIndexed { idx, entry ->
             canvas.drawText("${idx + 1}.", rect.left + 26f, y, numPaint)
-            canvas.drawText(truncateText(entry.title, 20), rect.left + 68f, y, titlePaint)
-            canvas.drawText(truncateText(entry.metricText, 24), rect.left + 68f, y + 30f, metricPaint)
+            canvas.drawText(
+                fitTextToWidth(entry.title, titlePaint, maxEntryWidth),
+                rect.left + RANK_TEXT_START_OFFSET,
+                y,
+                titlePaint
+            )
+            canvas.drawText(
+                fitTextToWidth(entry.metricText, metricPaint, maxEntryWidth),
+                rect.left + RANK_TEXT_START_OFFSET,
+                y + 30f,
+                metricPaint
+            )
             y += 88f
         }
     }
 
-    private fun truncateText(text: String, maxChars: Int): String {
-        val trimmed = text.trim()
-        return if (trimmed.length <= maxChars) trimmed else trimmed.take(maxChars - 1) + "…"
+    internal fun createRankingTitlePaint(): Paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = 26f
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+    }
+
+    internal fun createRankingMetricPaint(): Paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#A5C0B5")
+        textSize = 21f
+    }
+
+    /**
+     * Measures rendered text width using [Paint.measureText] and trims with an ellipsis so
+     * Japanese/CJK and long mixed titles never overflow [maxWidthPx] into adjacent columns.
+     */
+    internal fun fitTextToWidth(
+        text: String,
+        paint: Paint,
+        maxWidthPx: Float,
+        measureWidth: (String) -> Float = { paint.measureText(it) }
+    ): String {
+        val clean = text.trim().replace(Regex("\\s+"), " ")
+        if (clean.isEmpty() || maxWidthPx <= 0f) return ""
+        if (measureWidth(clean) <= maxWidthPx) return clean
+
+        val ellipsis = "…"
+        val ellipsisWidth = measureWidth(ellipsis)
+        if (ellipsisWidth > maxWidthPx) return ""
+
+        // Binary search the longest prefix such that prefix + ellipsis fits within maxWidthPx
+        var low = 0
+        var high = clean.length
+        while (low < high) {
+            val mid = (low + high + 1) / 2
+            val candidate = clean.substring(0, mid).trimEnd() + ellipsis
+            if (measureWidth(candidate) <= maxWidthPx) {
+                low = mid
+            } else {
+                high = mid - 1
+            }
+        }
+        var count = low
+        // Avoid splitting a UTF-16 surrogate pair
+        if (count > 0 && count < clean.length && Character.isHighSurrogate(clean[count - 1])) {
+            count--
+        }
+        var prefix = clean.substring(0, count).trimEnd()
+        while (prefix.isNotEmpty() && measureWidth(prefix + ellipsis) > maxWidthPx) {
+            var nextLen = prefix.length - 1
+            if (nextLen > 0 && Character.isHighSurrogate(prefix[nextLen - 1])) {
+                nextLen--
+            }
+            prefix = prefix.substring(0, nextLen).trimEnd()
+        }
+        return if (prefix.isEmpty()) ellipsis else prefix + ellipsis
     }
 
     private fun weekdayLabelJa(isoDay: Int): String = when (isoDay) {

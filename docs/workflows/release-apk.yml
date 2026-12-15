@@ -1,29 +1,104 @@
 name: Release APK (Draft)
 
+# NOTE:
+# - Stored in docs/workflows/ because automation PATs intentionally omit `workflow` scope.
+# - Activation under .github/workflows/ requires a separate owner-approved PR.
+# - Strictly manual (`workflow_dispatch` only); no automatic trigger on tag push.
+# - Unsigned APKs produced when `enable_signing` is false CANNOT be installed on standard Android devices.
+
 on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release tag (e.g. v0.4.0)'
+        description: 'Existing trusted release tag (e.g. v0.4.0); workflow MUST be dispatched on refs/tags/<release_tag>'
         required: true
         type: string
-  push:
-    tags:
-      - 'v*'
+      expected_commit_sha:
+        description: 'Approved full 40-char commit SHA matching the tag and checkout target'
+        required: true
+        type: string
+      enable_signing:
+        description: 'Explicitly opt in to release APK signing (default false; fails closed if secrets are missing)'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
 
+concurrency:
+  group: release-apk-${{ inputs.release_tag }}
+  cancel-in-progress: false
+
 jobs:
-  build-and-draft-release:
+  validate-and-build:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
-      contents: write
+      contents: read
+    outputs:
+      verified_tag: ${{ steps.verify.outputs.verified_tag }}
+      verified_sha: ${{ steps.verify.outputs.verified_sha }}
+      signing_status: ${{ steps.package.outputs.signing_status }}
+      apk_filename: ${{ steps.package.outputs.apk_filename }}
 
     steps:
-      - name: Checkout repository
+      - name: Validate inputs and dispatch ref before checkout
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          EXPECTED_SHA: ${{ inputs.expected_commit_sha }}
+          GITHUB_REF_FULL: ${{ github.ref }}
+          GITHUB_SHA_FULL: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: Invalid release_tag format: ${RELEASE_TAG}" >&2
+            exit 1
+          fi
+          if [[ ! "${EXPECTED_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "ERROR: expected_commit_sha must be a 40-char lowercase hex SHA." >&2
+            exit 1
+          fi
+          if [[ "${GITHUB_REF_FULL}" != "refs/tags/${RELEASE_TAG}" ]]; then
+            echo "ERROR: Workflow must be dispatched directly on refs/tags/${RELEASE_TAG} (got ${GITHUB_REF_FULL})." >&2
+            exit 1
+          fi
+          if [[ "${GITHUB_SHA_FULL}" != "${EXPECTED_SHA}" ]]; then
+            echo "ERROR: Dispatch SHA (${GITHUB_SHA_FULL}) does not match expected_commit_sha (${EXPECTED_SHA})." >&2
+            exit 1
+          fi
+
+      - name: Checkout approved commit SHA
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.expected_commit_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify existing trusted tag, commit SHA match, and no Release conflict
+        id: verify
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          EXPECTED_SHA: ${{ inputs.expected_commit_sha }}
+        run: |
+          set -euo pipefail
+          if ! git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}" >/dev/null 2>&1; then
+            echo "ERROR: Tag ${RELEASE_TAG} does not exist in repository. Implicit tag creation is prohibited." >&2
+            exit 1
+          fi
+          TAG_COMMIT_SHA="$(git rev-parse "refs/tags/${RELEASE_TAG}^{commit}")"
+          HEAD_SHA="$(git rev-parse HEAD)"
+          if [[ "${TAG_COMMIT_SHA}" != "${EXPECTED_SHA}" || "${HEAD_SHA}" != "${EXPECTED_SHA}" ]]; then
+            echo "ERROR: Commit SHA mismatch (tag=${TAG_COMMIT_SHA}, head=${HEAD_SHA}, expected=${EXPECTED_SHA})." >&2
+            exit 1
+          fi
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            echo "ERROR: A GitHub Release (draft or published) already exists for ${RELEASE_TAG}. Stopping to avoid conflict." >&2
+            exit 1
+          fi
+          echo "verified_tag=${RELEASE_TAG}" >> "${GITHUB_OUTPUT}"
+          echo "verified_sha=${HEAD_SHA}" >> "${GITHUB_OUTPUT}"
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -40,56 +115,116 @@ jobs:
       - name: Build unsigned release APK
         run: ./gradlew :app:assembleRelease --no-daemon --stacktrace
 
-      - name: Sign APK if release signing secrets are configured
-        id: sign
+      - name: Package APK (unsigned by default; explicit opt-in signing fails closed)
+        id: package
         env:
+          ENABLE_SIGNING: ${{ inputs.enable_signing }}
+          RELEASE_TAG: ${{ steps.verify.outputs.verified_tag }}
+          GITHUB_REF_FULL: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          UNSIGNED_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
+          mkdir -p dist
+          if [[ "${ENABLE_SIGNING}" == "true" ]]; then
+            if [[ "${GITHUB_REF_FULL}" != "refs/tags/${RELEASE_TAG}" ]]; then
+              echo "ERROR: Signing requires approved tag ref refs/tags/${RELEASE_TAG}." >&2
+              exit 1
+            fi
+            cp "${UNSIGNED_APK}" "dist/spinlog-${RELEASE_TAG}-unsigned-staging.apk"
+            echo "signing_status=pending-sign" >> "${GITHUB_OUTPUT}"
+            echo "apk_filename=spinlog-${RELEASE_TAG}-release-signed.apk" >> "${GITHUB_OUTPUT}"
+          else
+            APK_NAME="spinlog-${RELEASE_TAG}-release-unsigned.apk"
+            cp "${UNSIGNED_APK}" "dist/${APK_NAME}"
+            (cd dist && sha256sum "${APK_NAME}" > SHA256SUMS.txt)
+            echo "signing_status=unsigned" >> "${GITHUB_OUTPUT}"
+            echo "apk_filename=${APK_NAME}" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Sign APK (explicit opt-in only; fail closed if any secret is missing)
+        if: ${{ inputs.enable_signing == true }}
+        env:
+          RELEASE_TAG: ${{ steps.verify.outputs.verified_tag }}
+          GITHUB_REF_FULL: ${{ github.ref }}
           SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
           SIGNING_KEYSTORE_PASSWORD: ${{ secrets.SIGNING_KEYSTORE_PASSWORD }}
           SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
           SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          UNSIGNED_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
-          mkdir -p dist
-          if [ -n "${SIGNING_KEYSTORE_BASE64}" ] && [ -n "${SIGNING_KEYSTORE_PASSWORD}" ] && [ -n "${SIGNING_KEY_ALIAS}" ] && [ -n "${SIGNING_KEY_PASSWORD}" ]; then
-            KEYSTORE_FILE="$(mktemp)"
-            trap 'rm -f "${KEYSTORE_FILE}"' EXIT
-            printf '%s' "${SIGNING_KEYSTORE_BASE64}" | base64 -d > "${KEYSTORE_FILE}"
-            BUILD_TOOLS_DIR="$(ls -d "${ANDROID_HOME}/build-tools"/* | sort -V | tail -n 1)"
-            ALIGNED_APK="dist/spinlog-aligned.apk"
-            SIGNED_APK="dist/spinlog-release-signed.apk"
-            "${BUILD_TOOLS_DIR}/zipalign" -f -p 4 "${UNSIGNED_APK}" "${ALIGNED_APK}"
-            "${BUILD_TOOLS_DIR}/apksigner" sign \
-              --ks "${KEYSTORE_FILE}" \
-              --ks-pass "env:SIGNING_KEYSTORE_PASSWORD" \
-              --ks-key-alias "${SIGNING_KEY_ALIAS}" \
-              --key-pass "env:SIGNING_KEY_PASSWORD" \
-              --out "${SIGNED_APK}" \
-              "${ALIGNED_APK}"
-            rm -f "${ALIGNED_APK}"
-            "${BUILD_TOOLS_DIR}/apksigner" verify "${SIGNED_APK}"
-            APK_OUT="${SIGNED_APK}"
-            echo "apk_path=${APK_OUT}" >> "${GITHUB_OUTPUT}"
-            echo "signing_status=signed" >> "${GITHUB_OUTPUT}"
-          else
-            APK_OUT="dist/spinlog-release-unsigned.apk"
-            cp "${UNSIGNED_APK}" "${APK_OUT}"
-            echo "apk_path=${APK_OUT}" >> "${GITHUB_OUTPUT}"
-            echo "signing_status=unsigned" >> "${GITHUB_OUTPUT}"
+          if [[ "${GITHUB_REF_FULL}" != "refs/tags/${RELEASE_TAG}" ]]; then
+            echo "ERROR: Signing blocked outside approved tag ref." >&2
+            exit 1
           fi
-          (cd dist && sha256sum "$(basename "${APK_OUT}")" > SHA256SUMS.txt)
+          if [[ -z "${SIGNING_KEYSTORE_BASE64}" || -z "${SIGNING_KEYSTORE_PASSWORD}" || -z "${SIGNING_KEY_ALIAS}" || -z "${SIGNING_KEY_PASSWORD}" ]]; then
+            echo "ERROR: enable_signing=true requires all 4 signing secrets. Refusing to fall back to unsigned APK." >&2
+            exit 1
+          fi
+          KEYSTORE_FILE="$(mktemp)"
+          trap 'rm -f "${KEYSTORE_FILE}" "dist/spinlog-${RELEASE_TAG}-unsigned-staging.apk" "dist/spinlog-${RELEASE_TAG}-aligned.apk"' EXIT
+          printf '%s' "${SIGNING_KEYSTORE_BASE64}" | base64 -d > "${KEYSTORE_FILE}"
+          BUILD_TOOLS_DIR="$(ls -d "${ANDROID_HOME}/build-tools"/* | sort -V | tail -n 1)"
+          ALIGNED_APK="dist/spinlog-${RELEASE_TAG}-aligned.apk"
+          SIGNED_APK="dist/spinlog-${RELEASE_TAG}-release-signed.apk"
+          "${BUILD_TOOLS_DIR}/zipalign" -f -p 4 "dist/spinlog-${RELEASE_TAG}-unsigned-staging.apk" "${ALIGNED_APK}"
+          "${BUILD_TOOLS_DIR}/apksigner" sign \
+            --ks "${KEYSTORE_FILE}" \
+            --ks-pass "env:SIGNING_KEYSTORE_PASSWORD" \
+            --ks-key-alias "${SIGNING_KEY_ALIAS}" \
+            --key-pass "env:SIGNING_KEY_PASSWORD" \
+            --out "${SIGNED_APK}" \
+            "${ALIGNED_APK}"
+          "${BUILD_TOOLS_DIR}/apksigner" verify "${SIGNED_APK}"
+          rm -f "dist/spinlog-${RELEASE_TAG}-unsigned-staging.apk" "${ALIGNED_APK}"
+          (cd dist && sha256sum "$(basename "${SIGNED_APK}")" > SHA256SUMS.txt)
 
-      - name: Create Draft GitHub Release (requires manual approval to publish)
+      - name: Upload built release artifact for draft publishing job
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dist
+          path: |
+            dist/*.apk
+            dist/SHA256SUMS.txt
+          retention-days: 1
+
+  create-draft-release:
+    needs: validate-and-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download verified release artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: dist
+
+      - name: Create Draft GitHub Release on existing verified tag only
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG_NAME: ${{ inputs.release_tag || github.ref_name }}
-          APK_PATH: ${{ steps.sign.outputs.apk_path }}
-          SIGNING_STATUS: ${{ steps.sign.outputs.signing_status }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          TAG_NAME: ${{ needs.validate-and-build.outputs.verified_tag }}
+          VERIFIED_SHA: ${{ needs.validate-and-build.outputs.verified_sha }}
+          APK_FILENAME: ${{ needs.validate-and-build.outputs.apk_filename }}
+          ENABLE_SIGNING: ${{ inputs.enable_signing }}
         run: |
           set -euo pipefail
+          if gh release view "${TAG_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "ERROR: Release ${TAG_NAME} already exists. Aborting." >&2
+            exit 1
+          fi
+          if [[ "${ENABLE_SIGNING}" == "true" ]]; then
+            SIGNING_NOTE="Signed release APK (explicitly enabled via workflow_dispatch)."
+          else
+            SIGNING_NOTE="Unsigned release APK (signing disabled by default). NOTE: Unsigned APKs cannot be installed normally on standard Android devices without signing."
+          fi
           gh release create "${TAG_NAME}" \
-            "${APK_PATH}" \
+            "dist/${APK_FILENAME}" \
             "dist/SHA256SUMS.txt" \
+            --repo "${GITHUB_REPOSITORY}" \
             --draft \
+            --verify-tag \
             --title "SpinLog ${TAG_NAME}" \
-            --notes "Automated draft release (${SIGNING_STATUS} APK). Verify SHA256SUMS.txt and test before publishing."
+            --notes "Draft release for verified tag ${TAG_NAME} (commit ${VERIFIED_SHA}). ${SIGNING_NOTE} Verify SHA256SUMS.txt before manual approval and publishing."

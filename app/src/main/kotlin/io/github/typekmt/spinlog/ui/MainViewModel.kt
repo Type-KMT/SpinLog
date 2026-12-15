@@ -34,6 +34,9 @@ import io.github.typekmt.spinlog.data.local.SpinLogDatabase
 import io.github.typekmt.spinlog.data.preferences.PrivacyPreferences
 import io.github.typekmt.spinlog.data.repository.ImportOutcome
 import io.github.typekmt.spinlog.data.repository.SpinLogRepository
+import io.github.typekmt.spinlog.ui.export.WrappedCardData
+import io.github.typekmt.spinlog.ui.export.WrappedExportOpenException
+import io.github.typekmt.spinlog.ui.export.WrappedExportRenderException
 import io.github.typekmt.spinlog.ui.export.WrappedImageRenderer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -104,7 +107,7 @@ data class MainUiState(
         get() = importBatches.isNotEmpty()
 
     val isBusy: Boolean
-        get() = isImporting || isClearing || isClearingArtworkCache
+        get() = isImporting || isClearing || isClearingArtworkCache || isExportingWrapped
 
     val hasClearableArtworkCache: Boolean
         get() = artworkCacheCount > 0 ||
@@ -124,7 +127,11 @@ class MainViewModel internal constructor(
     application: Application,
     private val repository: SpinLogRepository,
     private val privacyPreferences: PrivacyPreferences = PrivacyPreferences(application),
-    private val artworkRepository: OEmbedArtworkRepository = OEmbedArtworkRepository(application.cacheDir)
+    private val artworkRepository: OEmbedArtworkRepository = OEmbedArtworkRepository(application.cacheDir),
+    private val wrappedStreamOpener: (Uri) -> OutputStream? = { uri ->
+        application.contentResolver.openOutputStream(uri)
+    },
+    private val wrappedPngRenderer: suspend (WrappedCardData) -> ByteArray = WrappedImageRenderer::renderWrappedPng
 ) : AndroidViewModel(application) {
 
     constructor(application: Application) : this(
@@ -136,13 +143,15 @@ class MainViewModel internal constructor(
 
     private val queryConfigFlow = MutableStateFlow(AnalyticsQueryConfig())
     private val timelineConfigFlow = MutableStateFlow(TimelineConfig())
-    private val deepDiveStackFlow = MutableStateFlow<List<DeepDiveTarget>>(emptyList())
+    private val deepDiveStackFlow = MutableStateFlow<List<DeepDiveEntry>>(emptyList())
     private val importStatusFlow = MutableStateFlow(ImportStatus())
     private val artworkStatusFlow = MutableStateFlow(ArtworkStatus())
     private val wrappedExportStatusFlow = MutableStateFlow(WrappedExportStatus())
 
     private val artworkRequestSeq = AtomicLong(0L)
     private var artworkLoadJob: Job? = null
+    private val exportRequestSeq = AtomicLong(0L)
+    private var wrappedExportJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -160,7 +169,8 @@ class MainViewModel internal constructor(
         timelineConfigFlow,
         deepDiveStackFlow
     ) { records, config, timelineCfg, deepDiveStack ->
-        val activeTarget = deepDiveStack.lastOrNull()
+        val activeEntry = deepDiveStack.lastOrNull()
+        val activeTarget = activeEntry?.target
         if (records.isEmpty()) {
             if (config.periodSelection != PeriodSelection.AllTime) {
                 queryConfigFlow.update { current ->
@@ -212,12 +222,13 @@ class MainViewModel internal constructor(
                 query = timelineCfg.query,
                 limit = timelineCfg.limit
             )
+            val deepDivePeriod = activeEntry?.periodOverride ?: report.periodSelection
             val deepDiveReport = activeTarget?.let { target ->
                 SpinLogAnalytics.computeDeepDive(
                     records = records,
                     target = target,
                     baseFilter = config.filter,
-                    periodSelection = report.periodSelection,
+                    periodSelection = deepDivePeriod,
                     sortByTime = sortByTime,
                     recentLimit = DEEP_DIVE_RECENT_LIMIT,
                     topSubItemsLimit = DEEP_DIVE_TOP_ITEMS_LIMIT
@@ -312,9 +323,15 @@ class MainViewModel internal constructor(
         initialValue = MainUiState(privacySettings = privacyPreferences.settings.value)
     )
 
+    private fun isAnyOperationBusy(): Boolean =
+        importStatusFlow.value.isImporting ||
+            importStatusFlow.value.isClearing ||
+            artworkStatusFlow.value.isClearingCache ||
+            wrappedExportStatusFlow.value.isExporting
+
     fun importFile(uri: Uri) {
         val current = importStatusFlow.value
-        if (current.isImporting || current.isClearing || artworkStatusFlow.value.isClearingCache) return
+        if (isAnyOperationBusy()) return
 
         viewModelScope.launch {
             importStatusFlow.value = current.copy(
@@ -438,9 +455,11 @@ class MainViewModel internal constructor(
         }
     }
 
-    fun openDeepDive(target: DeepDiveTarget) {
+    fun openDeepDive(target: DeepDiveTarget, periodOverride: PeriodSelection? = null) {
         deepDiveStackFlow.update { stack ->
-            if (stack.lastOrNull() == target) stack else stack + target
+            val effectiveOverride = periodOverride ?: stack.lastOrNull()?.periodOverride
+            val entry = DeepDiveEntry(target = target, periodOverride = effectiveOverride)
+            if (stack.lastOrNull() == entry) stack else stack + entry
         }
     }
 
@@ -547,8 +566,7 @@ class MainViewModel internal constructor(
     }
 
     fun clearArtworkCache() {
-        val importState = importStatusFlow.value
-        if (importState.isClearing || importState.isImporting || artworkStatusFlow.value.isClearingCache) return
+        if (isAnyOperationBusy()) return
         artworkRequestSeq.incrementAndGet()
         artworkLoadJob?.cancel()
         viewModelScope.launch {
@@ -589,13 +607,16 @@ class MainViewModel internal constructor(
 
     fun clearAllData() {
         val current = importStatusFlow.value
-        if (current.isImporting || current.isClearing || artworkStatusFlow.value.isClearingCache) return
+        if (isAnyOperationBusy()) return
 
         artworkRequestSeq.incrementAndGet()
         artworkLoadJob?.cancel()
+        exportRequestSeq.incrementAndGet()
+        wrappedExportJob?.cancel()
         viewModelScope.launch {
             importStatusFlow.value = current.copy(isClearing = true, errorMessage = null)
             artworkStatusFlow.update { it.copy(cacheErrorMessage = null) }
+            wrappedExportStatusFlow.value = WrappedExportStatus()
             var dbCleared = false
             try {
                 // 1. Clear Room database first
@@ -642,6 +663,7 @@ class MainViewModel internal constructor(
                 }
             } finally {
                 if (dbCleared) {
+                    wrappedExportStatusFlow.value = WrappedExportStatus()
                     importStatusFlow.value = ImportStatus(isClearing = false)
                 } else if (importStatusFlow.value.isClearing) {
                     importStatusFlow.value = importStatusFlow.value.copy(isClearing = false)
@@ -651,58 +673,141 @@ class MainViewModel internal constructor(
     }
 
 
-    fun exportWrappedImage(uri: Uri) {
-        val currentState = uiState.value
-        if (currentState.isBusy || wrappedExportStatusFlow.value.isExporting) return
-        val cardData = WrappedImageRenderer.buildCardData(currentState)
-        if (cardData == null) {
-            wrappedExportStatusFlow.value = WrappedExportStatus(
-                error = "書き出せる集計データがありません。"
-            )
-            return
+    private fun tryClaimWrappedExport(): Long? {
+        if (importStatusFlow.value.isImporting ||
+            importStatusFlow.value.isClearing ||
+            artworkStatusFlow.value.isClearingCache
+        ) {
+            return null
         }
-        viewModelScope.launch {
-            wrappedExportStatusFlow.value = WrappedExportStatus(isExporting = true)
-            try {
-                val stream = getApplication<Application>().contentResolver.openOutputStream(uri)
-                if (stream == null) {
-                    wrappedExportStatusFlow.value = WrappedExportStatus(
-                        error = "保存先ファイルを開けませんでした。"
-                    )
-                    return@launch
-                }
-                WrappedImageRenderer.exportWrappedPngToStream(cardData, stream)
-                wrappedExportStatusFlow.value = WrappedExportStatus(
-                    message = "Wrapped画像（PNG）を端末内に保存しました。"
-                )
-            } catch (e: CancellationException) {
-                wrappedExportStatusFlow.value = WrappedExportStatus()
-                throw e
-            } catch (_: Exception) {
-                wrappedExportStatusFlow.value = WrappedExportStatus(
-                    error = "Wrapped画像の書き出しに失敗しました。"
-                )
+        while (true) {
+            val current = wrappedExportStatusFlow.value
+            if (current.isExporting) return null
+            if (wrappedExportStatusFlow.compareAndSet(current, WrappedExportStatus(isExporting = true))) {
+                return exportRequestSeq.incrementAndGet()
             }
         }
     }
 
-    internal suspend fun exportWrappedPngToStream(outputStream: OutputStream): Boolean {
-        val cardData = WrappedImageRenderer.buildCardData(uiState.value) ?: return false
-        wrappedExportStatusFlow.value = WrappedExportStatus(isExporting = true)
-        return try {
-            WrappedImageRenderer.exportWrappedPngToStream(cardData, outputStream)
+    private fun publishWrappedExportIfCurrent(reqSeq: Long, status: WrappedExportStatus) {
+        if (exportRequestSeq.get() == reqSeq && !importStatusFlow.value.isClearing) {
+            wrappedExportStatusFlow.value = status
+        }
+    }
+
+    fun exportWrappedImage(uri: Uri) {
+        exportWrappedImageJob(uri)
+    }
+
+    internal fun exportWrappedImageJob(uri: Uri): Job? {
+        if (isAnyOperationBusy()) return null
+        val cardData = WrappedImageRenderer.buildCardData(uiState.value)
+        if (cardData == null) {
             wrappedExportStatusFlow.value = WrappedExportStatus(
-                message = "Wrapped画像（PNG）を端末内に保存しました。"
+                error = "書き出せる集計データがありません。"
+            )
+            return null
+        }
+        val reqSeq = tryClaimWrappedExport() ?: return null
+        val job = viewModelScope.launch {
+            try {
+                WrappedImageRenderer.exportWrappedPngWithOpener(
+                    data = cardData,
+                    openStream = { wrappedStreamOpener(uri) },
+                    renderer = wrappedPngRenderer
+                )
+                if (isActive) {
+                    publishWrappedExportIfCurrent(
+                        reqSeq,
+                        WrappedExportStatus(
+                            message = "Wrapped画像（PNG）を指定された保存先へ書き出しました。"
+                        )
+                    )
+                }
+            } catch (e: CancellationException) {
+                publishWrappedExportIfCurrent(
+                    reqSeq,
+                    WrappedExportStatus(
+                        error = "Wrapped画像の書き出しが中断されました。保存先に不完全なファイルが残っている可能性があるため、必要に応じて確認・削除してください。"
+                    )
+                )
+                throw e
+            } catch (_: WrappedExportRenderException) {
+                publishWrappedExportIfCurrent(
+                    reqSeq,
+                    WrappedExportStatus(
+                        error = "Wrapped画像の生成に失敗しました。保存先への書き込みは行われていません。"
+                    )
+                )
+            } catch (_: WrappedExportOpenException) {
+                publishWrappedExportIfCurrent(
+                    reqSeq,
+                    WrappedExportStatus(
+                        error = "保存先ファイルを開けませんでした。"
+                    )
+                )
+            } catch (_: Exception) {
+                publishWrappedExportIfCurrent(
+                    reqSeq,
+                    WrappedExportStatus(
+                        error = "Wrapped画像の書き込みまたは保存完了処理に失敗しました。保存先に不完全なファイルが残っている可能性があるため、必要に応じてファイルアプリ等から確認・削除してください。"
+                    )
+                )
+            } finally {
+                if (exportRequestSeq.get() == reqSeq && wrappedExportStatusFlow.value.isExporting) {
+                    wrappedExportStatusFlow.update { it.copy(isExporting = false) }
+                }
+            }
+        }
+        wrappedExportJob = job
+        return job
+    }
+
+    internal suspend fun exportWrappedPngToStream(outputStream: OutputStream): Boolean {
+        if (isAnyOperationBusy()) return false
+        val cardData = WrappedImageRenderer.buildCardData(uiState.value) ?: return false
+        val reqSeq = tryClaimWrappedExport() ?: return false
+        return try {
+            WrappedImageRenderer.exportWrappedPngToStream(
+                data = cardData,
+                outputStream = outputStream,
+                renderer = wrappedPngRenderer
+            )
+            publishWrappedExportIfCurrent(
+                reqSeq,
+                WrappedExportStatus(
+                    message = "Wrapped画像（PNG）を指定された保存先へ書き出しました。"
+                )
             )
             true
         } catch (e: CancellationException) {
-            wrappedExportStatusFlow.value = WrappedExportStatus()
+            publishWrappedExportIfCurrent(
+                reqSeq,
+                WrappedExportStatus(
+                    error = "Wrapped画像の書き出しが中断されました。保存先に不完全なファイルが残っている可能性があるため、必要に応じて確認・削除してください。"
+                )
+            )
             throw e
-        } catch (_: Exception) {
-            wrappedExportStatusFlow.value = WrappedExportStatus(
-                error = "Wrapped画像の書き出しに失敗しました。"
+        } catch (_: WrappedExportRenderException) {
+            publishWrappedExportIfCurrent(
+                reqSeq,
+                WrappedExportStatus(
+                    error = "Wrapped画像の生成に失敗しました。"
+                )
             )
             false
+        } catch (_: Exception) {
+            publishWrappedExportIfCurrent(
+                reqSeq,
+                WrappedExportStatus(
+                    error = "Wrapped画像の書き込みまたは保存完了処理に失敗しました。保存先に不完全なファイルが残っている可能性があるため、必要に応じてファイルアプリ等から確認・削除してください。"
+                )
+            )
+            false
+        } finally {
+            if (exportRequestSeq.get() == reqSeq && wrappedExportStatusFlow.value.isExporting) {
+                wrappedExportStatusFlow.update { it.copy(isExporting = false) }
+            }
         }
     }
 
@@ -784,6 +889,11 @@ class MainViewModel internal constructor(
         val cacheListingFailed: Boolean = false,
         val isClearingCache: Boolean = false,
         val cacheErrorMessage: String? = null
+    )
+
+    private data class DeepDiveEntry(
+        val target: DeepDiveTarget,
+        val periodOverride: PeriodSelection? = null
     )
 
     private data class WrappedExportStatus(
