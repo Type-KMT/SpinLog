@@ -34,16 +34,22 @@ interface OEmbedNetworkClient {
 
 /**
  * Strict HTTPS-only network client for Spotify oEmbed metadata and thumbnail images.
- * Enforces host allowlists, disables redirects, caps response sizes, and disconnects
- * active [HttpURLConnection] instances immediately upon coroutine cancellation via
- * public [suspendCancellableCoroutine] + [invokeOnCancellation] hooks.
- * Note: Already-transmitted network packets cannot be recalled after they leave the device.
+ * Enforces host allowlists, disables redirects, caps response sizes, and triggers best-effort
+ * non-blocking resource release via public [suspendCancellableCoroutine] + [invokeOnCancellation].
+ *
+ * Cancellation & cleanup semantics:
+ * - [HttpURLConnection.disconnect] and [InputStream.close] are dispatched onto [cleanupExecutor]
+ *   as independent tasks (with `disconnect()` dispatched first) so cancelling from a UI or caller
+ *   thread is never blocked by I/O or `close()` waiting on `disconnect()`.
+ * - Actual network interruption is best-effort; already-transmitted packets or immediate TCP
+ *   teardown are not guaranteed.
  */
 class HttpsOEmbedNetworkClient(
     private val connectTimeoutMs: Int = 5_000,
     private val readTimeoutMs: Int = 5_000,
     private val connectionOpener: (URL) -> HttpURLConnection = { it.openConnection() as HttpURLConnection },
-    private val ioExecutor: Executor = Dispatchers.IO.asExecutor()
+    private val ioExecutor: Executor = Dispatchers.IO.asExecutor(),
+    private val cleanupExecutor: Executor = Dispatchers.IO.asExecutor()
 ) : OEmbedNetworkClient {
 
     override suspend fun fetchOEmbedJson(oEmbedUrl: String): String? {
@@ -64,22 +70,36 @@ class HttpsOEmbedNetworkClient(
             val activeConnection = AtomicReference<HttpURLConnection?>(null)
             val activeInput = AtomicReference<InputStream?>(null)
 
-            fun abortResources() {
-                val input = activeInput.getAndSet(null)
+            // Dispatches disconnect() before close() on independent cleanup tasks so neither the
+            // cancelling/UI thread nor disconnect() can be blocked by a slow or waiting close().
+            fun scheduleAbortResources() {
                 val conn = activeConnection.getAndSet(null)
-                runCatching { input?.close() }
-                runCatching { conn?.disconnect() }
+                val input = activeInput.getAndSet(null)
+                if (conn != null) {
+                    runCatching {
+                        cleanupExecutor.execute { runCatching { conn.disconnect() } }
+                    }.onFailure {
+                        runCatching { conn.disconnect() }
+                    }
+                }
+                if (input != null) {
+                    runCatching {
+                        cleanupExecutor.execute { runCatching { input.close() } }
+                    }.onFailure {
+                        runCatching { input.close() }
+                    }
+                }
             }
 
             cont.invokeOnCancellation {
                 cancelled.set(true)
-                abortResources()
+                scheduleAbortResources()
             }
 
             try {
                 ioExecutor.execute {
                     if (cancelled.get() || !cont.isActive) {
-                        abortResources()
+                        scheduleAbortResources()
                         return@execute
                     }
                     var result: ByteArray? = null
@@ -88,7 +108,7 @@ class HttpsOEmbedNetworkClient(
                         activeConnection.set(connection)
                         // Re-check after registering activeConnection to close race with invokeOnCancellation
                         if (cancelled.get() || !cont.isActive) {
-                            abortResources()
+                            scheduleAbortResources()
                             return@execute
                         }
                         connection.requestMethod = "GET"
@@ -99,31 +119,37 @@ class HttpsOEmbedNetworkClient(
                         connection.setRequestProperty("User-Agent", "SpinLog-Android/0.3")
                         val code = connection.responseCode
                         if (cancelled.get() || !cont.isActive) {
-                            abortResources()
+                            scheduleAbortResources()
                             return@execute
                         }
                         if (code == HttpURLConnection.HTTP_OK) {
                             val input = connection.inputStream
                             activeInput.set(input)
                             if (cancelled.get() || !cont.isActive) {
-                                abortResources()
+                                scheduleAbortResources()
                                 return@execute
                             }
-                            input.use { stream ->
-                                result = readBoundedBytes(stream, maxBytes, cancelled)
-                            }
+                            result = readBoundedBytes(input, maxBytes, cancelled)
                         }
                     } catch (_: Exception) {
                         result = null
                     } finally {
-                        abortResources()
-                        if (!cancelled.get() && cont.isActive) {
-                            cont.resume(result)
+                        if (cancelled.get() || !cont.isActive) {
+                            scheduleAbortResources()
+                        } else {
+                            // Normal or error completion on I/O thread: release any remaining resources cleanly
+                            val conn = activeConnection.getAndSet(null)
+                            val input = activeInput.getAndSet(null)
+                            runCatching { conn?.disconnect() }
+                            runCatching { input?.close() }
+                            if (!cancelled.get() && cont.isActive) {
+                                cont.resume(result)
+                            }
                         }
                     }
                 }
             } catch (_: Exception) {
-                abortResources()
+                scheduleAbortResources()
                 if (cont.isActive) {
                     cont.resume(null)
                 }
@@ -158,16 +184,21 @@ class HttpsOEmbedNetworkClient(
 }
 
 /**
- * Distinguishes displayable (valid, non-expired) cache entries from physical residual files
- * (expired .img, .tmp, or other leftover files) and directory enumeration errors.
+ * Distinguishes displayable (valid, non-expired, committed) cache entries from physical residual
+ * files (expired .img, uncommitted .tmp, or other leftover files), rollback cleanup failures,
+ * and directory enumeration errors.
  */
 data class ArtworkCacheStatus(
     val displayableEntryCount: Int,
     val physicalDiskFileCount: Int,
-    val directoryListingFailed: Boolean
+    val directoryListingFailed: Boolean,
+    val hasRollbackCleanupFailure: Boolean = false
 ) {
     val hasClearableOrResidualData: Boolean
-        get() = displayableEntryCount > 0 || physicalDiskFileCount > 0 || directoryListingFailed
+        get() = displayableEntryCount > 0 ||
+            physicalDiskFileCount > 0 ||
+            directoryListingFailed ||
+            hasRollbackCleanupFailure
 }
 
 data class CacheClearResult(
@@ -205,16 +236,19 @@ sealed interface ArtworkLoadResult {
 /**
  * On-demand, opt-in, cache-backed Spotify oEmbed artwork repository.
  *
- * Privacy & cache guarantees:
+ * Privacy & cache commit semantics:
  * - Re-checks live [PrivacyPolicySnapshot] (including monotonic generation), [cacheEpoch],
  *   and coroutine cancellation before and after cache decode, before every network call,
- *   and both before and after disk cache write commit (rolling back if revoked mid-write).
- * - Enforces [ttlMs] (30 days by default) on both in-memory and on-disk caches, preserving
- *   original creation timestamps when loading disk entries into memory.
- * - Validates and downsamples images off the main thread before caching; corrupt or oversized
- *   images are rejected and never written to cache.
- * - Accounts for all physical residual files (including expired .img and .tmp files) and
- *   treats directory listing failures as non-cleared rather than 0 remaining.
+ *   and at the atomic cache commit point inside [mutex].
+ * - Two-phase staging & commit: downloaded images are first written only to an uncommitted `.tmp`
+ *   file. Only if permission/generation/cacheEpoch/cancellation are STILL valid at the commit point
+ *   is the `.tmp` file promoted to `.img` and published into [memoryCache].
+ * - If revoked or cancelled BEFORE the commit point, `.img` is never created and `.tmp` deletion
+ *   is attempted. Even if `.tmp` deletion fails, uncommitted `.tmp` files are never read as valid
+ *   cache (including after re-enabling opt-in or process restart) and are surfaced as residual
+ *   files for retry deletion.
+ * - If revoked AFTER the commit point, the validly committed cache entry is preserved for future
+ *   authorized offline display, while the revoked call itself does not publish [ArtworkLoadResult.Ready].
  */
 class OEmbedArtworkRepository(
     baseCacheDir: File,
@@ -226,16 +260,24 @@ class OEmbedArtworkRepository(
     private val maxDiskEntries: Int = DEFAULT_MAX_DISK_ENTRIES,
     private val fileDeleter: (File) -> Boolean = { it.delete() },
     private val fileLister: (File) -> Array<File>? = { it.listFiles() },
-    private val onDiskCacheWrittenHook: (() -> Unit)? = null
+    private val onDiskCacheStagedHook: (() -> Unit)? = null,
+    private val onDiskCacheCommittedHook: (() -> Unit)? = null
 ) {
     private data class CachedArtworkEntry(
         val bytes: ByteArray,
         val cachedAtEpochMs: Long
     )
 
+    private enum class CommitOutcome {
+        ABORTED_BEFORE_STAGE,
+        ROLLED_BACK_BEFORE_COMMIT,
+        COMMITTED
+    }
+
     private val cacheDir = File(baseCacheDir, CACHE_SUBDIR)
     private val mutex = Mutex()
     private val cacheEpoch = AtomicLong(1L)
+    private val rollbackCleanupFailure = AtomicBoolean(false)
     private val memoryCache = object : LinkedHashMap<String, CachedArtworkEntry>(32, 0.75f, true) {
         override fun removeEldestEntry(
             eldest: MutableMap.MutableEntry<String, CachedArtworkEntry>?
@@ -268,7 +310,7 @@ class OEmbedArtworkRepository(
 
         val cacheKey = sha256Hex(deepLink.spotifyUri)
 
-        // 1. Check in-memory (with TTL) and on-disk (with TTL) caches first (zero network)
+        // 1. Check in-memory (with TTL) and committed on-disk .img (with TTL) caches first (zero network)
         val cachedEntry = mutex.withLock {
             readValidMemoryCacheLocked(cacheKey)
                 ?: readValidDiskCacheLocked(cacheKey)?.also { diskEntry ->
@@ -332,7 +374,7 @@ class OEmbedArtworkRepository(
             return@withContext ArtworkLoadResult.Failed
         }
 
-        // 4. Validate & safely decode image off the main thread BEFORE caching
+        // 4. Validate & safely decode image off the main thread BEFORE staging/caching
         coroutineContext.ensureActive()
         if (!isNetworkFetchStillAuthorized(policyProvider(), startGen, startEpoch)) {
             return@withContext ArtworkLoadResult.BlockedByPrivacy
@@ -340,32 +382,37 @@ class OEmbedArtworkRepository(
         val decodedBitmap = imageDecoder.decodeSafely(imageBytes)
             ?: return@withContext ArtworkLoadResult.Failed
 
-        // 5. Final atomic commit check: verify before AND after disk write, rolling back on mid-write revocation
-        val stored = mutex.withLock {
+        // 5. Two-phase stage (.tmp) -> atomic commit (.img + memoryCache) inside mutex
+        val commitOutcome = mutex.withLock {
             if (!coroutineContext.isActive || !isNetworkFetchStillAuthorized(policyProvider(), startGen, startEpoch)) {
-                false
+                CommitOutcome.ABORTED_BEFORE_STAGE
             } else {
                 val now = clockMs()
-                writeDiskCacheLocked(cacheKey, imageBytes, now)
-                onDiskCacheWrittenHook?.invoke()
-                val stillAuthorizedAfterWrite = coroutineContext.isActive &&
+                val stagedTemp = stageDiskCacheTempLocked(cacheKey, imageBytes, now)
+                onDiskCacheStagedHook?.invoke()
+
+                // Commit boundary: check live authorization and cancellation BEFORE promoting .tmp -> .img
+                val authorizedAtCommit = coroutineContext.isActive &&
                     isNetworkFetchStillAuthorized(policyProvider(), startGen, startEpoch)
-                if (!stillAuthorizedAfterWrite) {
-                    rollbackWrittenCacheEntryLocked(cacheKey)
-                    false
+                if (!authorizedAtCommit) {
+                    cleanupUncommittedTempLocked(stagedTemp)
+                    CommitOutcome.ROLLED_BACK_BEFORE_COMMIT
                 } else {
+                    commitStagedDiskCacheLocked(cacheKey, stagedTemp, imageBytes, now)
                     memoryCache[cacheKey] = CachedArtworkEntry(bytes = imageBytes, cachedAtEpochMs = now)
                     pruneDiskCacheLocked()
-                    true
+                    onDiskCacheCommittedHook?.invoke()
+                    CommitOutcome.COMMITTED
                 }
             }
         }
-        if (!stored) {
+        if (commitOutcome != CommitOutcome.COMMITTED) {
             decodedBitmap.recycle()
             coroutineContext.ensureActive()
             return@withContext ArtworkLoadResult.BlockedByPrivacy
         }
 
+        // If revoked AFTER commit point, preserve the committed cache entry but do not publish Ready to this call
         if (!coroutineContext.isActive || !isNetworkFetchStillAuthorized(policyProvider(), startGen, startEpoch)) {
             decodedBitmap.recycle()
             coroutineContext.ensureActive()
@@ -380,9 +427,9 @@ class OEmbedArtworkRepository(
     }
 
     /**
-     * Returns detailed cache status distinguishing displayable (non-expired) entries,
-     * physical residual disk files (including failed-to-delete expired .img and .tmp files),
-     * and directory listing failures.
+     * Returns detailed cache status distinguishing displayable (non-expired, committed) entries,
+     * physical residual disk files (including failed-to-delete expired .img and uncommitted .tmp files),
+     * rollback cleanup failures, and directory listing failures.
      */
     suspend fun getCacheStatus(): ArtworkCacheStatus = withContext(Dispatchers.IO) {
         mutex.withLock {
@@ -416,29 +463,34 @@ class OEmbedArtworkRepository(
                                 physicalDiskFiles++
                             }
                         } else {
-                            // Residual .tmp or unexpected cache file remains physically on disk
+                            // Uncommitted .tmp or other residual file remains physically on disk
                             physicalDiskFiles++
                         }
                     }
                 }
             }
+            if (physicalDiskFiles == 0 && !listingFailed) {
+                rollbackCleanupFailure.set(false)
+            }
             ArtworkCacheStatus(
                 displayableEntryCount = validKeys.size,
                 physicalDiskFileCount = physicalDiskFiles,
-                directoryListingFailed = listingFailed
+                directoryListingFailed = listingFailed,
+                hasRollbackCleanupFailure = rollbackCleanupFailure.get() && (physicalDiskFiles > 0 || listingFailed)
             )
         }
     }
 
     /**
-     * Returns total valid (non-expired) displayable cached entry count across memory and disk.
+     * Returns total valid (non-expired, committed) displayable cached entry count across memory and disk.
      */
     suspend fun getCachedEntryCount(): Int = getCacheStatus().displayableEntryCount
 
     /**
      * Invalidates any in-flight fetches via [cacheEpoch], clears memory cache, deletes ALL disk
-     * files in cacheDir (valid .img, expired .img, .tmp, and residual files), and reports accurate
-     * deleted/failed/remaining counts and directory listing failures without swallowing errors.
+     * files in cacheDir (valid .img, expired .img, uncommitted .tmp, and residual files), and
+     * reports accurate deleted/failed/remaining counts and directory listing failures without
+     * swallowing errors.
      */
     suspend fun clearCache(): CacheClearResult = withContext(Dispatchers.IO) {
         cacheEpoch.incrementAndGet()
@@ -446,6 +498,7 @@ class OEmbedArtworkRepository(
             val deletedMemory = memoryCache.size
             memoryCache.clear()
             if (!cacheDir.exists()) {
+                rollbackCleanupFailure.set(false)
                 return@withLock CacheClearResult(
                     deletedMemoryCount = deletedMemory,
                     deletedDiskCount = 0,
@@ -499,7 +552,7 @@ class OEmbedArtworkRepository(
                     remainingDisplayable++
                 }
             }
-            CacheClearResult(
+            val result = CacheClearResult(
                 deletedMemoryCount = deletedMemory,
                 deletedDiskCount = deletedDisk,
                 failedDiskCount = failedDisk,
@@ -507,6 +560,10 @@ class OEmbedArtworkRepository(
                 remainingDisplayableCount = remainingDisplayable,
                 directoryListingFailed = false
             )
+            if (result.isFullyCleared) {
+                rollbackCleanupFailure.set(false)
+            }
+            result
         }
     }
 
@@ -548,6 +605,9 @@ class OEmbedArtworkRepository(
         return entry
     }
 
+    /**
+     * Reads ONLY committed `.img` files; uncommitted `.tmp` files are never read as valid cache.
+     */
     private fun readValidDiskCacheLocked(cacheKey: String): CachedArtworkEntry? {
         val file = File(cacheDir, "$cacheKey$IMG_EXT")
         if (!file.isFile) return null
@@ -564,36 +624,50 @@ class OEmbedArtworkRepository(
         }
     }
 
-    private fun writeDiskCacheLocked(cacheKey: String, bytes: ByteArray, timestampMs: Long) {
+    private fun stageDiskCacheTempLocked(cacheKey: String, bytes: ByteArray, timestampMs: Long): File? {
+        return try {
+            if (!cacheDir.exists()) {
+                cacheDir.mkdirs()
+            }
+            val temp = File(cacheDir, "$cacheKey$TMP_EXT")
+            temp.writeBytes(bytes)
+            temp.setLastModified(timestampMs)
+            temp
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun commitStagedDiskCacheLocked(
+        cacheKey: String,
+        stagedTemp: File?,
+        bytes: ByteArray,
+        timestampMs: Long
+    ) {
         try {
             if (!cacheDir.exists()) {
                 cacheDir.mkdirs()
             }
             val target = File(cacheDir, "$cacheKey$IMG_EXT")
-            val temp = File(cacheDir, "$cacheKey$TMP_EXT")
-            temp.writeBytes(bytes)
-            temp.setLastModified(timestampMs)
-            if (!temp.renameTo(target)) {
+            if (stagedTemp != null && stagedTemp.exists() && stagedTemp.renameTo(target)) {
+                target.setLastModified(timestampMs)
+            } else {
                 target.writeBytes(bytes)
                 target.setLastModified(timestampMs)
-                runCatching { fileDeleter(temp) }
-            } else {
-                target.setLastModified(timestampMs)
+                if (stagedTemp != null && stagedTemp.exists()) {
+                    runCatching { fileDeleter(stagedTemp) }
+                }
             }
         } catch (_: Exception) {
-            // Disk cache write failure is non-fatal; memory cache remains visible via getCacheStatus()
+            // Disk cache commit failure is non-fatal; memory cache remains visible via getCacheStatus()
         }
     }
 
-    private fun rollbackWrittenCacheEntryLocked(cacheKey: String) {
-        memoryCache.remove(cacheKey)
-        val target = File(cacheDir, "$cacheKey$IMG_EXT")
-        if (target.exists()) {
-            runCatching { fileDeleter(target) }
-        }
-        val temp = File(cacheDir, "$cacheKey$TMP_EXT")
-        if (temp.exists()) {
-            runCatching { fileDeleter(temp) }
+    private fun cleanupUncommittedTempLocked(stagedTemp: File?) {
+        if (stagedTemp == null || !stagedTemp.exists()) return
+        val deleted = runCatching { fileDeleter(stagedTemp) }.getOrDefault(false)
+        if (!deleted && stagedTemp.exists()) {
+            rollbackCleanupFailure.set(true)
         }
     }
 

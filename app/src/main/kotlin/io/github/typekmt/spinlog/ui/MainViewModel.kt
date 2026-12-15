@@ -44,7 +44,9 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicLong
 
 sealed interface ArtworkUiState {
@@ -448,42 +450,43 @@ class MainViewModel internal constructor(
         }
         artworkLoadJob = viewModelScope.launch {
             artworkStatusFlow.update { it.copy(uri = spotifyUri, state = ArtworkUiState.Loading) }
-            val result = artworkRepository.loadArtworkOnDemand(
-                spotifyUri = spotifyUri,
-                policyProvider = { privacyPreferences.currentPolicySnapshot() }
-            )
-            if (!isActive || artworkRequestSeq.get() != requestSeq || importStatusFlow.value.isClearing) {
-                if (result is ArtworkLoadResult.Ready) result.bitmap.recycle()
-                return@launch
-            }
-            val latestPolicy = privacyPreferences.currentPolicySnapshot()
-            val latestCacheEpoch = artworkRepository.currentCacheEpoch()
-            val generationOrEpochChanged =
-                latestPolicy.generation != startPolicy.generation ||
-                    latestCacheEpoch != startCacheEpoch
-            val mapped = when {
-                !latestPolicy.settings.oEmbedArtworkOptIn || generationOrEpochChanged -> {
-                    if (result is ArtworkLoadResult.Ready) result.bitmap.recycle()
-                    ArtworkUiState.BlockedByPrivacy
-                }
-                result is ArtworkLoadResult.Ready -> ArtworkUiState.Ready(result.bitmap, result.fromCache)
-                result is ArtworkLoadResult.BlockedByPrivacy -> ArtworkUiState.BlockedByPrivacy
-                result is ArtworkLoadResult.Unavailable -> ArtworkUiState.Unavailable
-                else -> ArtworkUiState.Failed
-            }
-            val cacheStatus = artworkRepository.getCacheStatus()
-            if (!isActive || artworkRequestSeq.get() != requestSeq || importStatusFlow.value.isClearing) {
-                if (mapped is ArtworkUiState.Ready) mapped.bitmap.recycle()
-                return@launch
-            }
-            artworkStatusFlow.update {
-                it.copy(
-                    uri = spotifyUri,
-                    state = mapped,
-                    cacheCount = cacheStatus.displayableEntryCount,
-                    residualDiskFileCount = cacheStatus.physicalDiskFileCount,
-                    cacheListingFailed = cacheStatus.directoryListingFailed
+            try {
+                val result = artworkRepository.loadArtworkOnDemand(
+                    spotifyUri = spotifyUri,
+                    policyProvider = { privacyPreferences.currentPolicySnapshot() }
                 )
+                if (!isActive || artworkRequestSeq.get() != requestSeq || importStatusFlow.value.isClearing) {
+                    if (result is ArtworkLoadResult.Ready) result.bitmap.recycle()
+                    return@launch
+                }
+                val latestPolicy = privacyPreferences.currentPolicySnapshot()
+                val latestCacheEpoch = artworkRepository.currentCacheEpoch()
+                val generationOrEpochChanged =
+                    latestPolicy.generation != startPolicy.generation ||
+                        latestCacheEpoch != startCacheEpoch
+                val mapped = when {
+                    !latestPolicy.settings.oEmbedArtworkOptIn || generationOrEpochChanged -> {
+                        if (result is ArtworkLoadResult.Ready) result.bitmap.recycle()
+                        ArtworkUiState.BlockedByPrivacy
+                    }
+                    result is ArtworkLoadResult.Ready -> ArtworkUiState.Ready(result.bitmap, result.fromCache)
+                    result is ArtworkLoadResult.BlockedByPrivacy -> ArtworkUiState.BlockedByPrivacy
+                    result is ArtworkLoadResult.Unavailable -> ArtworkUiState.Unavailable
+                    else -> ArtworkUiState.Failed
+                }
+                if (!isActive || artworkRequestSeq.get() != requestSeq || importStatusFlow.value.isClearing) {
+                    if (mapped is ArtworkUiState.Ready) mapped.bitmap.recycle()
+                    return@launch
+                }
+                artworkStatusFlow.update {
+                    it.copy(uri = spotifyUri, state = mapped)
+                }
+            } finally {
+                // Always refresh residual cache status even when this Job is cancelled so rollback
+                // cleanup failures are never lost from UI state.
+                withContext(NonCancellable) {
+                    refreshArtworkCacheStatus()
+                }
             }
         }
     }
@@ -620,17 +623,19 @@ class MainViewModel internal constructor(
 
     private suspend fun refreshArtworkCacheStatus() {
         val status = artworkRepository.getCacheStatus()
-        val listingErr = if (status.directoryListingFailed) {
-            "アートワークキャッシュ一覧の確認に失敗したため残存状態が不明です。再度削除をお試しください。"
-        } else {
-            null
+        val statusErr = when {
+            status.directoryListingFailed ->
+                "アートワークキャッシュ一覧の確認に失敗したため残存状態が不明です。再度削除をお試しください。"
+            status.hasRollbackCleanupFailure ->
+                "取得中断時の一時キャッシュファイルを削除できませんでした（残存ファイル: ${status.physicalDiskFileCount}件）。再度削除をお試しください。"
+            else -> null
         }
         artworkStatusFlow.update {
             it.copy(
                 cacheCount = status.displayableEntryCount,
                 residualDiskFileCount = status.physicalDiskFileCount,
                 cacheListingFailed = status.directoryListingFailed,
-                cacheErrorMessage = listingErr ?: it.cacheErrorMessage
+                cacheErrorMessage = statusErr ?: it.cacheErrorMessage
             )
         }
     }

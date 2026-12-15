@@ -578,4 +578,96 @@ class MainViewModelRoomTest {
                 cacheDir.deleteRecursively()
             }
         }
+
+    @Test
+    fun viewModel_cancelledFetchWithRollbackDeleteFailure_stillSurfacesResidualErrorAndRetryInUi() =
+        runBlocking(Dispatchers.Default) {
+            val json = """
+                [
+                  {
+                    "ts": "2025-07-01T10:00:00Z",
+                    "platform": "android",
+                    "ms_played": 200000,
+                    "master_metadata_track_name": "Cancel Rollback Song",
+                    "master_metadata_album_artist_name": "Cancel Rollback Artist",
+                    "master_metadata_album_album_name": "Cancel Rollback Album",
+                    "spotify_track_uri": "spotify:track:9uLU6hMCjMI75M1A2tKUQH",
+                    "skipped": false
+                  }
+                ]
+            """.trimIndent()
+            val zipBytes = buildZip(
+                mapOf("Spotify Extended Streaming History/Streaming_History_Audio_2025_0.json" to json.toByteArray(StandardCharsets.UTF_8))
+            )
+            repository.importFromStream(ByteArrayInputStream(zipBytes), "cancel_rollback.zip", isZip = true)
+
+            val fakeClient = object : OEmbedNetworkClient {
+                override suspend fun fetchOEmbedJson(oEmbedUrl: String): String =
+                    """{"title":"Cancel Rollback Song","thumbnail_url":"https://i.scdn.co/image/cancelrollback"}"""
+                override suspend fun fetchImageBytes(imageUrl: String): ByteArray = createSyntheticPngBytes()
+            }
+            val stagedEntered = CountDownLatch(1)
+            val releaseStaged = CountDownLatch(1)
+            val allowDelete = AtomicBoolean(false)
+            val cacheDir = File(application.cacheDir, "vm_cancel_rollback_${System.nanoTime()}").apply { mkdirs() }
+            val prefs = PrivacyPreferences(application).apply { resetToDefaults() }
+            val artworkRepo = OEmbedArtworkRepository(
+                baseCacheDir = cacheDir,
+                networkClient = fakeClient,
+                fileDeleter = { f -> if (allowDelete.get()) f.delete() else false },
+                onDiskCacheStagedHook = {
+                    stagedEntered.countDown()
+                    releaseStaged.await(10, TimeUnit.SECONDS)
+                }
+            )
+            val vm = MainViewModel(application, repository, prefs, artworkRepo)
+
+            try {
+                val loaded = withTimeout(5_000L) { vm.uiState.first { it.hasAnyRecords && it.topArtists.isNotEmpty() } }
+                vm.openDeepDive(DeepDiveTarget.Artist(loaded.topArtists.first().key, loaded.topArtists.first().title))
+                val dive = withTimeout(5_000L) { vm.uiState.first { it.deepDiveReport != null } }
+                vm.setOfflineOnlyMode(false)
+                vm.setOEmbedArtworkOptIn(true)
+
+                vm.requestArtworkForUri(dive.deepDiveReport?.primarySpotifyUri)
+                assertTrue("Expected staging hook to be entered", stagedEntered.await(5, TimeUnit.SECONDS))
+
+                // Revoke opt-in (cancels artworkLoadJob) while rollback deletion fails
+                vm.setOEmbedArtworkOptIn(false)
+                releaseStaged.countDown()
+
+                // Cancelled Job must NOT drop the residual cache status / error update
+                val residualState = withTimeout(5_000L) {
+                    vm.uiState.first {
+                        it.artworkResidualFileCount == 1 && it.artworkCacheErrorMessage != null
+                    }
+                }
+                assertEquals(0, residualState.artworkCacheCount)
+                assertEquals(1, residualState.artworkResidualFileCount)
+                assertNotNull(residualState.artworkCacheErrorMessage)
+                assertTrue(residualState.hasClearableArtworkCache)
+
+                // Leaving Deep Dive exposes the error & retry button on Data tab
+                vm.closeDeepDive()
+                val closedState = withTimeout(5_000L) { vm.uiState.first { it.deepDiveReport == null } }
+                val dataBranch = resolveMainScreenBranch(closedState, MainTab.DATA)
+                assertTrue(dataBranch.showsArtworkCacheError)
+                assertTrue(dataBranch.canInvokeClearArtworkCache)
+
+                // Retry deletion succeeds and clears error cleanly
+                allowDelete.set(true)
+                vm.clearArtworkCache()
+                val cleaned = withTimeout(5_000L) {
+                    vm.uiState.first {
+                        !it.isClearingArtworkCache && it.artworkResidualFileCount == 0 && it.artworkCacheErrorMessage == null
+                    }
+                }
+                assertEquals(0, cleaned.artworkCacheCount)
+                assertFalse(cleaned.hasClearableArtworkCache)
+            } finally {
+                releaseStaged.countDown()
+                prefs.resetToDefaults()
+                cacheDir.deleteRecursively()
+            }
+        }
 }

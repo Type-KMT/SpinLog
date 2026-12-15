@@ -559,7 +559,7 @@ class OEmbedArtworkRepositoryTest {
             val repo = OEmbedArtworkRepository(
                 baseCacheDir = cacheRoot,
                 networkClient = client,
-                onDiskCacheWrittenHook = {
+                onDiskCacheStagedHook = {
                     // Simulate revocation happening right as disk write completes
                     policyRef.set(
                         PrivacyPolicySnapshot(PrivacySettings(offlineOnlyMode = false, oEmbedArtworkOptIn = false), generation = 2L)
@@ -646,5 +646,195 @@ class OEmbedArtworkRepositoryTest {
             val listFailClear = listFailRepo.clearCache()
             assertTrue(listFailClear.directoryListingFailed)
             assertFalse(listFailClear.isFullyCleared)
+        }
+
+    @Test
+    fun httpsClient_cancelDoesNotBlockCallerThread_andDisconnectRunsEvenWhenCloseWaitsForDisconnect() =
+        runBlocking(Dispatchers.Default) {
+            val ioExecutor = Executors.newSingleThreadExecutor()
+            val cleanupExecutor = Executors.newFixedThreadPool(2)
+            val readEntered = CountDownLatch(1)
+            val disconnectEntered = CountDownLatch(1)
+            val allowDisconnectFinish = CountDownLatch(1)
+            val disconnectFinished = CountDownLatch(1)
+            val closeFinished = CountDownLatch(1)
+
+            val fakeConn = object : HttpURLConnection(URL("https://i.scdn.co/image/close_waits_disconnect")) {
+                private val readUnblock = CountDownLatch(1)
+                override fun connect() {}
+                override fun usingProxy(): Boolean = false
+                override fun getResponseCode(): Int = HTTP_OK
+                override fun disconnect() {
+                    disconnectEntered.countDown()
+                    allowDisconnectFinish.await(10, TimeUnit.SECONDS)
+                    disconnectFinished.countDown()
+                    readUnblock.countDown()
+                }
+                override fun getInputStream(): InputStream = object : InputStream() {
+                    override fun read(): Int {
+                        readEntered.countDown()
+                        readUnblock.await(10, TimeUnit.SECONDS)
+                        throw IOException("aborted")
+                    }
+                    override fun read(b: ByteArray, off: Int, len: Int): Int {
+                        readEntered.countDown()
+                        readUnblock.await(10, TimeUnit.SECONDS)
+                        throw IOException("aborted")
+                    }
+                    override fun close() {
+                        // Simulate a close() implementation that blocks until disconnect() completes
+                        assertTrue(disconnectFinished.await(5, TimeUnit.SECONDS))
+                        closeFinished.countDown()
+                    }
+                }
+            }
+
+            try {
+                val client = HttpsOEmbedNetworkClient(
+                    connectionOpener = { fakeConn },
+                    ioExecutor = ioExecutor,
+                    cleanupExecutor = cleanupExecutor
+                )
+                val job = launch {
+                    client.fetchImageBytes("https://i.scdn.co/image/close_waits_disconnect")
+                }
+                assertTrue("Expected read() to be entered", readEntered.await(5, TimeUnit.SECONDS))
+
+                // Calling job.cancel() MUST return immediately without waiting for disconnect() or close()
+                job.cancel()
+                assertEquals(
+                    "disconnect() must still be gated when job.cancel() returns",
+                    1L,
+                    allowDisconnectFinish.count
+                )
+
+                // disconnect() must start on cleanupExecutor without being blocked by close()
+                assertTrue("Expected disconnect() to start promptly", disconnectEntered.await(2, TimeUnit.SECONDS))
+
+                // Release disconnect() -> both disconnect() and close() finish cleanly
+                allowDisconnectFinish.countDown()
+                assertTrue("Expected disconnect() to complete", disconnectFinished.await(2, TimeUnit.SECONDS))
+                assertTrue("Expected close() to complete after disconnect()", closeFinished.await(2, TimeUnit.SECONDS))
+                withTimeout(3_000L) { job.join() }
+                assertTrue(job.isCancelled)
+            } finally {
+                allowDisconnectFinish.countDown()
+                ioExecutor.shutdownNow()
+                cleanupExecutor.shutdownNow()
+            }
+        }
+
+    @Test
+    fun loadArtwork_rollbackDeleteFailure_neverReusesUncommittedAfterReEnableOrRestart_andRetriesCleanly() =
+        runBlocking(Dispatchers.Default) {
+            val validPng = createValidSmallPng(16, 16)
+            val uri = "spotify:track:9999999999999999999999"
+            val policyRef = AtomicReference(
+                PrivacyPolicySnapshot(PrivacySettings(offlineOnlyMode = false, oEmbedArtworkOptIn = true), generation = 1L)
+            )
+            val allowDelete = AtomicBoolean(false)
+            val client = FakeOEmbedNetworkClient(
+                oEmbedResponse = { """{"title":"RollbackFail","thumbnail_url":"https://i.scdn.co/image/rollbackfail"}""" },
+                imageResponse = { validPng }
+            )
+            val cacheRoot = tempFolder.newFolder("rollbackDeleteFailDir")
+            val repo = OEmbedArtworkRepository(
+                baseCacheDir = cacheRoot,
+                networkClient = client,
+                fileDeleter = { f -> if (allowDelete.get()) f.delete() else false },
+                onDiskCacheStagedHook = {
+                    // Revoke permission right before commit while fileDeleter fails
+                    policyRef.set(
+                        PrivacyPolicySnapshot(PrivacySettings(offlineOnlyMode = false, oEmbedArtworkOptIn = false), generation = 2L)
+                    )
+                }
+            )
+
+            assertEquals(ArtworkLoadResult.BlockedByPrivacy, repo.loadArtworkOnDemand(uri) { policyRef.get() })
+
+            // Uncommitted .tmp remains physically on disk, NOT counted as displayable cache
+            val statusAfterFail = repo.getCacheStatus()
+            assertEquals(0, statusAfterFail.displayableEntryCount)
+            assertEquals(1, statusAfterFail.physicalDiskFileCount)
+            assertTrue(statusAfterFail.hasRollbackCleanupFailure)
+            assertTrue(statusAfterFail.hasClearableOrResidualData)
+
+            // Re-enabling opt-in in offline mode on SAME instance must NOT reuse uncommitted image
+            val offlineOptIn = PrivacySettings(offlineOnlyMode = true, oEmbedArtworkOptIn = true)
+            assertEquals(ArtworkLoadResult.BlockedByPrivacy, repo.loadArtworkOnDemand(uri, offlineOptIn))
+
+            // Simulated process restart (fresh repository instance) must STILL NOT reuse uncommitted image
+            val noNetClient = FakeOEmbedNetworkClient(
+                oEmbedResponse = { throw AssertionError("Must not hit network in offline mode") },
+                imageResponse = { throw AssertionError("Must not hit network in offline mode") }
+            )
+            val restartedRepo = OEmbedArtworkRepository(
+                baseCacheDir = cacheRoot,
+                networkClient = noNetClient,
+                fileDeleter = { f -> if (allowDelete.get()) f.delete() else false }
+            )
+            assertEquals(ArtworkLoadResult.BlockedByPrivacy, restartedRepo.loadArtworkOnDemand(uri, offlineOptIn))
+            val restartedStatus = restartedRepo.getCacheStatus()
+            assertEquals(0, restartedStatus.displayableEntryCount)
+            assertEquals(1, restartedStatus.physicalDiskFileCount)
+            assertTrue(restartedStatus.hasClearableOrResidualData)
+
+            // Retrying deletion once filesystem allows it clears the residual .tmp cleanly
+            allowDelete.set(true)
+            val retryResult = restartedRepo.clearCache()
+            assertTrue(retryResult.isFullyCleared)
+            assertEquals(1, retryResult.deletedDiskCount)
+            assertEquals(0, retryResult.remainingCount)
+            val finalStatus = restartedRepo.getCacheStatus()
+            assertEquals(0, finalStatus.displayableEntryCount)
+            assertEquals(0, finalStatus.physicalDiskFileCount)
+            assertFalse(finalStatus.hasClearableOrResidualData)
+        }
+
+    @Test
+    fun loadArtwork_commitBoundary_revocationBeforeCommitDiscards_whileRevocationAfterCommitPreservesCommittedCache() =
+        runBlocking(Dispatchers.Default) {
+            val validPng = createValidSmallPng(16, 16)
+            val uriExisting = "spotify:track:1010101010101010101010"
+            val uriBeforeCommit = "spotify:track:2020202020202020202020"
+            val uriAfterCommit = "spotify:track:3030303030303030303030"
+            val cacheRoot = tempFolder.newFolder("commitBoundaryDir")
+            val allowed = PrivacySettings(offlineOnlyMode = false, oEmbedArtworkOptIn = true)
+            val offlineOptIn = PrivacySettings(offlineOnlyMode = true, oEmbedArtworkOptIn = true)
+
+            // Seed a validly committed existing cache entry
+            val seedClient = FakeOEmbedNetworkClient(
+                oEmbedResponse = { """{"title":"Existing","thumbnail_url":"https://i.scdn.co/image/existing"}""" },
+                imageResponse = { validPng }
+            )
+            val seedRepo = OEmbedArtworkRepository(cacheRoot, seedClient)
+            assertTrue(seedRepo.loadArtworkOnDemand(uriExisting, allowed) is ArtworkLoadResult.Ready)
+
+            // Boundary A: Revoke BEFORE commit -> uriBeforeCommit is discarded, uriExisting stays intact
+            val policyA = AtomicReference(PrivacyPolicySnapshot(allowed, generation = 1L))
+            val repoBefore = OEmbedArtworkRepository(
+                baseCacheDir = cacheRoot,
+                networkClient = seedClient,
+                onDiskCacheStagedHook = {
+                    policyA.set(PrivacyPolicySnapshot(PrivacySettings(offlineOnlyMode = false, oEmbedArtworkOptIn = false), generation = 2L))
+                }
+            )
+            assertEquals(ArtworkLoadResult.BlockedByPrivacy, repoBefore.loadArtworkOnDemand(uriBeforeCommit) { policyA.get() })
+            assertEquals(ArtworkLoadResult.BlockedByPrivacy, repoBefore.loadArtworkOnDemand(uriBeforeCommit, offlineOptIn))
+            val existingStillReady = repoBefore.loadArtworkOnDemand(uriExisting, offlineOptIn)
+            assertTrue(existingStillReady is ArtworkLoadResult.Ready && existingStillReady.fromCache)
+
+            // Boundary B: Revoke AFTER commit -> revoked call gets BlockedByPrivacy, but committed entry is preserved offline
+            val policyB = AtomicReference(PrivacyPolicySnapshot(allowed, generation = 10L))
+            val repoAfter = OEmbedArtworkRepository(
+                baseCacheDir = cacheRoot,
+                networkClient = seedClient,
+                onDiskCacheCommittedHook = {
+                    policyB.set(PrivacyPolicySnapshot(PrivacySettings(offlineOnlyMode = false, oEmbedArtworkOptIn = false), generation = 11L))
+                }
+            )
+            assertEquals(ArtworkLoadResult.BlockedByPrivacy, repoAfter.loadArtworkOnDemand(uriAfterCommit) { policyB.get() })
+            val committedStillReady = repoAfter.loadArtworkOnDemand(uriAfterCommit, offlineOptIn)
+            assertTrue(committedStillReady is ArtworkLoadResult.Ready && committedStillReady.fromCache)
         }
 }
