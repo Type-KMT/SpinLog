@@ -6,10 +6,10 @@ Privacy-first Android viewer for **Spotify Extended Streaming History** (`my_spo
 - **100% Local Processing**: Import standard (non-ZIP64) `my_spotify_data.zip` archives—or individual `Streaming_History_*.json` files—directly from your Android device without uploading personal data to any server. *(ZIP64 archives are not supported in Phase 1/2 and are rejected safely without modifying existing data.)*
 - **Privacy by Design**: `ip_addr` and user identifiers are discarded immediately during streaming parse and are never stored in the database or included in deduplication hashes.
 - **Atomic Incremental Updates**: Re-importing a newer Spotify export ZIP merges new records and skips duplicates automatically via unambiguous SHA-256 record fingerprints inside a single Room transaction (failures or cancellation roll back cleanly without touching existing data).
-- **Expressive Dashboard, Trends & Rankings**: Explore your listening hours, yearly & monthly trend charts, device breakdown, and Top 50 rankings (Artists, Tracks, Albums) across All-Time, Last 30/90/365 Days, or any specific year—with toggles for ≥ 30s plays, podcasts, and video tracks.
+- **Expressive Dashboard, Trends & Rankings**: Explore your listening hours, yearly & monthly trend charts, full device breakdown, and Top 50 rankings (Artists, Tracks, Albums) across All-Time, Last 30/90/365 Days (anchored to the latest timestamp in your archive), or any specific year—with toggles for ≥ 30s plays, podcasts, and video tracks.
 
 ## Architecture
-- `:core` — Pure Kotlin/JVM module containing streaming ZIP/JSON parsing, unambiguous SHA-256 deduplication, device family normalization, and single-pass analytics aggregation.
+- `:core` — Pure Kotlin/JVM module containing streaming ZIP/JSON parsing, unambiguous SHA-256 deduplication, device family normalization, and in-memory analytics aggregation.
 - `:app` — Android application (Jetpack Compose, Material 3 Expressive theme, 4-tab dashboard, Room DB with exported schemas, SAF document import).
 
 ## Roadmap

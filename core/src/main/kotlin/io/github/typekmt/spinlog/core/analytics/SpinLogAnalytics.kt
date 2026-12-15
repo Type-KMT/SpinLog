@@ -1,9 +1,10 @@
 package io.github.typekmt.spinlog.core.analytics
 
 import io.github.typekmt.spinlog.core.model.AnalyticsFilter
+import io.github.typekmt.spinlog.core.model.AnalyticsKeyCodec
 import io.github.typekmt.spinlog.core.model.DashboardReport
 import io.github.typekmt.spinlog.core.model.DeviceBreakdownItem
-import io.github.typekmt.spinlog.core.model.DeviceFamily
+import io.github.typekmt.spinlog.core.model.DeviceShareRow
 import io.github.typekmt.spinlog.core.model.MediaType
 import io.github.typekmt.spinlog.core.model.MonthlyBucket
 import io.github.typekmt.spinlog.core.model.NormalizedPlaybackRecord
@@ -14,6 +15,7 @@ import io.github.typekmt.spinlog.core.model.YearlyBucket
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
+import java.util.Locale
 
 object SpinLogAnalytics {
 
@@ -46,26 +48,31 @@ object SpinLogAnalytics {
         return years.sortedDescending()
     }
 
+    /**
+     * Resolves inclusive `[startEpochMs, endEpochMs]` bounds for [selection] anchored to
+     * [archiveLatestEpochMs] (the latest playback timestamp across the full imported archive).
+     * Relative windows use exact day counts (`minusDays(30)`, `minusDays(90)`, `minusDays(365)`).
+     */
     fun resolvePeriodBounds(
         selection: PeriodSelection,
-        latestEpochMs: Long?,
+        archiveLatestEpochMs: Long?,
         zoneId: ZoneId = ZoneId.systemDefault()
     ): Pair<Long?, Long?> {
         return when (selection) {
             PeriodSelection.AllTime -> null to null
             PeriodSelection.Last30Days -> {
-                val end = latestEpochMs ?: return null to null
+                val end = archiveLatestEpochMs ?: return null to null
                 val start = Instant.ofEpochMilli(end).atZone(zoneId).minusDays(30).toInstant().toEpochMilli()
                 start to end
             }
             PeriodSelection.Last90Days -> {
-                val end = latestEpochMs ?: return null to null
+                val end = archiveLatestEpochMs ?: return null to null
                 val start = Instant.ofEpochMilli(end).atZone(zoneId).minusDays(90).toInstant().toEpochMilli()
                 start to end
             }
             PeriodSelection.Last365Days -> {
-                val end = latestEpochMs ?: return null to null
-                val start = Instant.ofEpochMilli(end).atZone(zoneId).minusYears(1).toInstant().toEpochMilli()
+                val end = archiveLatestEpochMs ?: return null to null
+                val start = Instant.ofEpochMilli(end).atZone(zoneId).minusDays(365).toInstant().toEpochMilli()
                 start to end
             }
             is PeriodSelection.SpecificYear -> {
@@ -82,6 +89,12 @@ object SpinLogAnalytics {
         }
     }
 
+    /**
+     * Computes all dashboard metrics for the given [baseFilter] and [periodSelection].
+     * Period bounds and [DashboardReport.availableYears] are derived from the full archive [records]
+     * independently of media/duration filters, so toggling 30s/podcast/video filters never shifts
+     * period boundaries or unexpectedly resets a selected year.
+     */
     fun computeDashboard(
         records: List<NormalizedPlaybackRecord>,
         baseFilter: AnalyticsFilter = AnalyticsFilter(),
@@ -89,32 +102,34 @@ object SpinLogAnalytics {
         sortByTime: Boolean = true,
         rankingLimit: Int = 50
     ): DashboardReport {
-        val unboundedFilter = baseFilter.copy(startEpochMs = null, endEpochMs = null)
-        val mediaFiltered = filterRecords(records, unboundedFilter)
-        val years = availableYears(mediaFiltered, baseFilter.zoneId)
-        val latestInScope = mediaFiltered.maxOfOrNull { it.playedAtEpochMs }
+        val archiveYears = availableYears(records, baseFilter.zoneId)
+        var archiveEarliest: Long? = null
+        var archiveLatest: Long? = null
+        for (r in records) {
+            if (archiveEarliest == null || r.playedAtEpochMs < archiveEarliest) {
+                archiveEarliest = r.playedAtEpochMs
+            }
+            if (archiveLatest == null || r.playedAtEpochMs > archiveLatest) {
+                archiveLatest = r.playedAtEpochMs
+            }
+        }
 
         val effectiveSelection = when (periodSelection) {
             is PeriodSelection.SpecificYear ->
-                if (periodSelection.year in years) periodSelection else PeriodSelection.AllTime
+                if (periodSelection.year in archiveYears) periodSelection else PeriodSelection.AllTime
             else -> periodSelection
         }
 
-        val (startMs, endMs) = resolvePeriodBounds(effectiveSelection, latestInScope, baseFilter.zoneId)
-        val effectiveFilter = unboundedFilter.copy(startEpochMs = startMs, endEpochMs = endMs)
-        val scoped = if (startMs == null && endMs == null) {
-            mediaFiltered
-        } else {
-            mediaFiltered.filter { r ->
-                (startMs == null || r.playedAtEpochMs >= startMs) &&
-                    (endMs == null || r.playedAtEpochMs <= endMs)
-            }
-        }
+        val (startMs, endMs) = resolvePeriodBounds(effectiveSelection, archiveLatest, baseFilter.zoneId)
+        val effectiveFilter = baseFilter.copy(startEpochMs = startMs, endEpochMs = endMs)
+        val scoped = filterRecords(records, effectiveFilter)
 
         return DashboardReport(
             periodSelection = effectiveSelection,
             effectiveFilter = effectiveFilter,
-            availableYears = years,
+            archiveEarliestEpochMs = archiveEarliest,
+            archiveLatestEpochMs = archiveLatest,
+            availableYears = archiveYears,
             summary = computeSummaryFromFiltered(scoped),
             yearlyTrends = yearlyTrendsFromFiltered(scoped, effectiveFilter.zoneId),
             monthlyTrends = monthlyTrendsFromFiltered(scoped, effectiveFilter.zoneId),
@@ -123,6 +138,23 @@ object SpinLogAnalytics {
             topAlbums = topAlbumsFromFiltered(scoped, rankingLimit, sortByTime),
             deviceBreakdown = deviceBreakdownFromFiltered(scoped)
         )
+    }
+
+    /**
+     * Converts [devices] into exact, lossless chart shares covering every present device family.
+     * When total playback time is 0ms, `timeShare` is `null` (no artificial floor or division by zero).
+     */
+    fun computeDeviceShares(devices: List<DeviceBreakdownItem>): List<DeviceShareRow> {
+        if (devices.isEmpty()) return emptyList()
+        val totalMs = devices.sumOf { it.totalMsPlayed }
+        return devices.map { item ->
+            DeviceShareRow(
+                deviceFamily = item.deviceFamily,
+                playCount = item.playCount,
+                totalMsPlayed = item.totalMsPlayed,
+                timeShare = if (totalMs > 0L) item.totalMsPlayed.toDouble() / totalMs.toDouble() else null
+            )
+        }
     }
 
     fun computeSummary(
@@ -180,10 +212,8 @@ object SpinLogAnalytics {
         for (r in filtered) {
             totalMs += r.msPlayed
             titles.add(r.stableItemKey)
-            creators.add(r.displayCreator)
-            if (!r.albumName.isNullOrBlank()) {
-                albums.add("${r.displayCreator}|${r.albumName}")
-            }
+            creators.add(r.stableCreatorKey)
+            r.stableAlbumKey?.let { albums.add(it) }
             if (r.skipped != null) {
                 knownSkipCount++
                 if (r.skipped) skipCount++
@@ -209,12 +239,12 @@ object SpinLogAnalytics {
         return if (sortByTime) {
             compareByDescending<RankedItem> { it.totalMsPlayed }
                 .thenByDescending { it.playCount }
-                .thenBy { it.title.lowercase() }
+                .thenBy { it.title.lowercase(Locale.ROOT) }
                 .thenBy { it.key }
         } else {
             compareByDescending<RankedItem> { it.playCount }
                 .thenByDescending { it.totalMsPlayed }
-                .thenBy { it.title.lowercase() }
+                .thenBy { it.title.lowercase(Locale.ROOT) }
                 .thenBy { it.key }
         }
     }
@@ -227,11 +257,14 @@ object SpinLogAnalytics {
         return filtered.groupBy { it.stableItemKey }
             .map { (key, group) ->
                 val sample = group.first()
+                val uri = AnalyticsKeyCodec.normalizeUri(sample.spotifyTrackUri)
+                    ?: AnalyticsKeyCodec.normalizeUri(sample.spotifyEpisodeUri)
+                    ?: AnalyticsKeyCodec.normalizeUri(sample.audiobookUri)
                 RankedItem(
                     key = key,
                     title = sample.displayTitle,
                     subtitle = sample.displayCreator,
-                    spotifyUri = sample.spotifyTrackUri ?: sample.spotifyEpisodeUri ?: sample.audiobookUri,
+                    spotifyUri = uri,
                     playCount = group.size,
                     totalMsPlayed = group.sumOf { it.msPlayed }
                 )
@@ -245,12 +278,13 @@ object SpinLogAnalytics {
         limit: Int,
         sortByTime: Boolean
     ): List<RankedItem> {
-        return filtered.groupBy { it.displayCreator }
-            .map { (creator, group) ->
-                val sampleUri = group.firstNotNullOfOrNull { it.spotifyTrackUri }
+        return filtered.groupBy { it.stableCreatorKey }
+            .map { (key, group) ->
+                val sample = group.first()
+                val sampleUri = group.firstNotNullOfOrNull { AnalyticsKeyCodec.normalizeUri(it.spotifyTrackUri) }
                 RankedItem(
-                    key = creator,
-                    title = creator,
+                    key = key,
+                    title = sample.displayCreator,
                     subtitle = null,
                     spotifyUri = sampleUri,
                     playCount = group.size,
@@ -267,12 +301,15 @@ object SpinLogAnalytics {
         sortByTime: Boolean
     ): List<RankedItem> {
         return filtered.asSequence()
-            .filter { !it.albumName.isNullOrBlank() }
-            .groupBy { "${it.displayCreator.lowercase()}|${it.albumName!!.trim().lowercase()}" }
+            .mapNotNull { record ->
+                val albumKey = record.stableAlbumKey ?: return@mapNotNull null
+                albumKey to record
+            }
+            .groupBy({ it.first }, { it.second })
             .map { (key, group) ->
                 val sample = group.first()
                 val albumTitle = sample.albumName!!.trim()
-                val sampleUri = group.firstNotNullOfOrNull { it.spotifyTrackUri }
+                val sampleUri = group.firstNotNullOfOrNull { AnalyticsKeyCodec.normalizeUri(it.spotifyTrackUri) }
                 RankedItem(
                     key = key,
                     title = albumTitle,

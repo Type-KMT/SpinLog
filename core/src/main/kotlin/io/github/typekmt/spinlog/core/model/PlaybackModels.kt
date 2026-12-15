@@ -1,6 +1,7 @@
 package io.github.typekmt.spinlog.core.model
 
 import java.time.ZoneId
+import java.util.Locale
 
 enum class MediaType {
     TRACK,
@@ -20,6 +21,46 @@ enum class DeviceFamily {
     LINUX,
     WEB,
     OTHER
+}
+
+/**
+ * Unambiguous, collision-free analytics key encoder.
+ * Normalization policy for analytics identity (distinct from DB `recordHash` in `RecordHasher`):
+ * - Valid non-blank URIs are trimmed and preferred verbatim as item identity.
+ * - Fallback metadata fields (creator, title, album) are trimmed and lowercased with `Locale.ROOT`.
+ * - Each field is encoded with an explicit null/string type tag and character length (`N` vs `S:<len>:<val>`)
+ *   so delimiter characters (e.g. `|`, `;`, `:`) can never cause cross-field collisions.
+ */
+internal object AnalyticsKeyCodec {
+    fun normalizeText(value: String?): String? =
+        value?.trim()?.takeIf { it.isNotEmpty() }?.lowercase(Locale.ROOT)
+
+    fun normalizeUri(value: String?): String? =
+        value?.trim()?.takeIf { it.isNotEmpty() }
+
+    fun encodeField(value: String?): String =
+        if (value == null) "N" else "S:${value.length}:$value"
+
+    fun itemKey(record: NormalizedPlaybackRecord): String {
+        val uri = normalizeUri(record.spotifyTrackUri)
+            ?: normalizeUri(record.spotifyEpisodeUri)
+            ?: normalizeUri(record.audiobookUri)
+        if (uri != null) {
+            return "U:${uri.length}:$uri"
+        }
+        return "M;mt:${encodeField(record.mediaType.name)}" +
+            ";cr:${encodeField(normalizeText(record.displayCreator))}" +
+            ";ti:${encodeField(normalizeText(record.displayTitle))}" +
+            ";al:${encodeField(normalizeText(record.albumName))}"
+    }
+
+    fun creatorKey(record: NormalizedPlaybackRecord): String =
+        "C:${encodeField(normalizeText(record.displayCreator))}"
+
+    fun albumKey(record: NormalizedPlaybackRecord): String? {
+        val normAlbum = normalizeText(record.albumName) ?: return null
+        return "A;cr:${encodeField(normalizeText(record.displayCreator))};al:${encodeField(normAlbum)}"
+    }
 }
 
 /**
@@ -52,16 +93,26 @@ data class NormalizedPlaybackRecord(
     val incognitoMode: Boolean?
 ) {
     val displayTitle: String
-        get() = trackName ?: episodeName ?: audiobookChapterTitle ?: audiobookTitle ?: "Unknown"
+        get() = trackName?.trim()?.takeIf { it.isNotEmpty() }
+            ?: episodeName?.trim()?.takeIf { it.isNotEmpty() }
+            ?: audiobookChapterTitle?.trim()?.takeIf { it.isNotEmpty() }
+            ?: audiobookTitle?.trim()?.takeIf { it.isNotEmpty() }
+            ?: "Unknown"
 
     val displayCreator: String
-        get() = artistName ?: showName ?: audiobookTitle ?: "Unknown"
+        get() = artistName?.trim()?.takeIf { it.isNotEmpty() }
+            ?: showName?.trim()?.takeIf { it.isNotEmpty() }
+            ?: audiobookTitle?.trim()?.takeIf { it.isNotEmpty() }
+            ?: "Unknown"
 
     val stableItemKey: String
-        get() = spotifyTrackUri
-            ?: spotifyEpisodeUri
-            ?: audiobookUri
-            ?: "${mediaType.name}|${displayCreator.lowercase()}|${displayTitle.lowercase()}|${(albumName ?: "").lowercase()}"
+        get() = AnalyticsKeyCodec.itemKey(this)
+
+    val stableCreatorKey: String
+        get() = AnalyticsKeyCodec.creatorKey(this)
+
+    val stableAlbumKey: String?
+        get() = AnalyticsKeyCodec.albumKey(this)
 }
 
 data class ImportParseSummary(
@@ -162,9 +213,18 @@ data class DeviceBreakdownItem(
         get() = totalMsPlayed / 3_600_000.0
 }
 
+data class DeviceShareRow(
+    val deviceFamily: DeviceFamily,
+    val playCount: Int,
+    val totalMsPlayed: Long,
+    val timeShare: Double?
+)
+
 data class DashboardReport(
     val periodSelection: PeriodSelection,
     val effectiveFilter: AnalyticsFilter,
+    val archiveEarliestEpochMs: Long?,
+    val archiveLatestEpochMs: Long?,
     val availableYears: List<Int>,
     val summary: SummaryStats,
     val yearlyTrends: List<YearlyBucket>,

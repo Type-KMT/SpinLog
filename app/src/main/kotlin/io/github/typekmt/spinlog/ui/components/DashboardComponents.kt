@@ -1,5 +1,6 @@
 package io.github.typekmt.spinlog.ui.components
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -27,13 +28,15 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.typekmt.spinlog.core.model.AnalyticsFilter
-import io.github.typekmt.spinlog.core.model.DeviceBreakdownItem
 import io.github.typekmt.spinlog.core.model.DeviceFamily
+import io.github.typekmt.spinlog.core.model.DeviceShareRow
 import io.github.typekmt.spinlog.core.model.PeriodSelection
 import io.github.typekmt.spinlog.core.model.RankedItem
 import io.github.typekmt.spinlog.core.model.RankingSortMetric
@@ -44,6 +47,18 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 private val DATE_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy/MM/dd", Locale.US)
+
+private val DEVICE_PALETTE = listOf(
+    Color(0xFF1ED760), // Primary green
+    Color(0xFF66D9EF), // Cyan
+    Color(0xFFFFB86C), // Amber
+    Color(0xFFBD93F9), // Violet
+    Color(0xFFFF79C6), // Pink
+    Color(0xFF50FA7B), // Mint
+    Color(0xFFF1FA8C), // Soft yellow
+    Color(0xFFFF5555), // Coral red
+    Color(0xFF8B9AA2)  // Slate gray
+)
 
 fun formatHours(ms: Long): String {
     val hours = ms / 3_600_000.0
@@ -64,10 +79,13 @@ fun formatDurationMinutes(ms: Long): String {
     return String.format(Locale.US, "%d:%02d", mins, secs)
 }
 
+fun formatDate(epochMs: Long, zoneId: ZoneId): String =
+    Instant.ofEpochMilli(epochMs).atZone(zoneId).format(DATE_FORMATTER)
+
 fun formatDateRange(startMs: Long?, endMs: Long?, zoneId: ZoneId): String? {
     if (startMs == null || endMs == null) return null
-    val startText = Instant.ofEpochMilli(startMs).atZone(zoneId).format(DATE_FORMATTER)
-    val endText = Instant.ofEpochMilli(endMs).atZone(zoneId).format(DATE_FORMATTER)
+    val startText = formatDate(startMs, zoneId)
+    val endText = formatDate(endMs, zoneId)
     return if (startText == endText) startText else "$startText 〜 $endText"
 }
 
@@ -75,8 +93,38 @@ fun periodSelectionLabel(selection: PeriodSelection): String = when (selection) 
     PeriodSelection.AllTime -> "全期間"
     PeriodSelection.Last30Days -> "直近30日"
     PeriodSelection.Last90Days -> "直近90日"
-    PeriodSelection.Last365Days -> "直近1年"
+    PeriodSelection.Last365Days -> "直近365日"
     is PeriodSelection.SpecificYear -> "${selection.year}年"
+}
+
+fun formatPeriodScopeCaption(
+    periodSelection: PeriodSelection,
+    effectiveFilter: AnalyticsFilter,
+    archiveEarliestEpochMs: Long?,
+    archiveLatestEpochMs: Long?
+): String? {
+    val zone = effectiveFilter.zoneId
+    return when (periodSelection) {
+        PeriodSelection.AllTime -> {
+            val range = formatDateRange(archiveEarliestEpochMs, archiveLatestEpochMs, zone)
+            range?.let { "対象期間: $it（全履歴）" }
+        }
+        PeriodSelection.Last30Days,
+        PeriodSelection.Last90Days,
+        PeriodSelection.Last365Days -> {
+            val range = formatDateRange(effectiveFilter.startEpochMs, effectiveFilter.endEpochMs, zone)
+            val anchor = archiveLatestEpochMs?.let { formatDate(it, zone) }
+            if (range != null && anchor != null) {
+                "対象期間: $range（履歴最新日 $anchor 基準）"
+            } else {
+                null
+            }
+        }
+        is PeriodSelection.SpecificYear -> {
+            val range = formatDateRange(effectiveFilter.startEpochMs, effectiveFilter.endEpochMs, zone)
+            range?.let { "対象期間: $it" }
+        }
+    }
 }
 
 fun deviceFamilyLabel(family: DeviceFamily): String = when (family) {
@@ -96,6 +144,7 @@ fun PeriodSelectorStrip(
     selected: PeriodSelection,
     availableYears: List<Int>,
     onSelect: (PeriodSelection) -> Unit,
+    scopeCaption: String? = null,
     modifier: Modifier = Modifier
 ) {
     val options = buildList {
@@ -106,28 +155,40 @@ fun PeriodSelectorStrip(
         availableYears.forEach { add(PeriodSelection.SpecificYear(it)) }
     }
 
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .horizontalScroll(rememberScrollState()),
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
-        options.forEach { option ->
-            val isSelected = option == selected
-            FilterChip(
-                selected = isSelected,
-                onClick = { onSelect(option) },
-                shape = RoundedCornerShape(50),
-                colors = FilterChipDefaults.filterChipColors(
-                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                    selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
-                ),
-                label = {
-                    Text(
-                        text = periodSelectionLabel(option),
-                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
-                    )
-                }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            options.forEach { option ->
+                val isSelected = option == selected
+                FilterChip(
+                    selected = isSelected,
+                    onClick = { onSelect(option) },
+                    shape = RoundedCornerShape(50),
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                        selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
+                    ),
+                    label = {
+                        Text(
+                            text = periodSelectionLabel(option),
+                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                        )
+                    }
+                )
+            }
+        }
+        if (!scopeCaption.isNullOrBlank()) {
+            Text(
+                text = scopeCaption,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
     }
@@ -173,10 +234,9 @@ fun FilterChipRow(
 fun HeroSummaryCard(
     summary: SummaryStats,
     periodSelection: PeriodSelection,
-    zoneId: ZoneId,
+    scopeCaption: String?,
     modifier: Modifier = Modifier
 ) {
-    val dateSpan = formatDateRange(summary.earliestEpochMs, summary.latestEpochMs, zoneId)
     Card(
         modifier = modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.extraLarge,
@@ -188,29 +248,24 @@ fun HeroSummaryCard(
             modifier = Modifier.padding(22.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+            Surface(
+                shape = RoundedCornerShape(50),
+                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.2f)
             ) {
-                Surface(
-                    shape = RoundedCornerShape(50),
-                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.2f)
-                ) {
-                    Text(
-                        text = periodSelectionLabel(periodSelection),
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer
-                    )
-                }
-                if (dateSpan != null) {
-                    Text(
-                        text = dateSpan,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
-                    )
-                }
+                Text(
+                    text = periodSelectionLabel(periodSelection),
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                )
+            }
+
+            if (!scopeCaption.isNullOrBlank()) {
+                Text(
+                    text = scopeCaption,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
+                )
             }
 
             Text(
@@ -329,17 +384,12 @@ private fun SmallMetricCard(
 
 @Composable
 fun DeviceBreakdownCard(
-    devices: List<DeviceBreakdownItem>,
+    shares: List<DeviceShareRow>,
     modifier: Modifier = Modifier
 ) {
-    if (devices.isEmpty()) return
-    val totalMs = devices.sumOf { it.totalMsPlayed }.coerceAtLeast(1L)
-    val palette = listOf(
-        MaterialTheme.colorScheme.primary,
-        MaterialTheme.colorScheme.secondary,
-        MaterialTheme.colorScheme.tertiary,
-        MaterialTheme.colorScheme.outline
-    )
+    if (shares.isEmpty()) return
+    val hasTimeShares = shares.any { it.timeShare != null }
+    val trackColor = MaterialTheme.colorScheme.surfaceContainerHighest
 
     Card(
         modifier = modifier.fillMaxWidth(),
@@ -353,31 +403,47 @@ fun DeviceBreakdownCard(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text(
-                text = "再生デバイス構成",
+                text = "再生デバイス構成（全${shares.size}種）",
                 style = MaterialTheme.typography.titleMedium
             )
 
-            // Stacked proportion bar
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(14.dp)
-                    .clip(RoundedCornerShape(50))
-            ) {
-                devices.take(5).forEachIndexed { idx, item ->
-                    val fraction = (item.totalMsPlayed.toFloat() / totalMs.toFloat()).coerceAtLeast(0.02f)
-                    Box(
-                        modifier = Modifier
-                            .weight(fraction)
-                            .height(14.dp)
-                            .background(palette[idx % palette.size])
-                    )
+            if (hasTimeShares) {
+                // Exact proportional stacked bar covering 100% of all present devices without artificial minimum distortion
+                Canvas(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(14.dp)
+                        .clip(RoundedCornerShape(50))
+                ) {
+                    drawRect(color = trackColor, size = size)
+                    var x = 0f
+                    shares.forEachIndexed { idx, row ->
+                        val ratio = (row.timeShare ?: 0.0).toFloat().coerceIn(0f, 1f)
+                        val segWidth = if (idx == shares.lastIndex) {
+                            (size.width - x).coerceAtLeast(0f)
+                        } else {
+                            size.width * ratio
+                        }
+                        if (segWidth > 0f) {
+                            drawRect(
+                                color = DEVICE_PALETTE[idx % DEVICE_PALETTE.size],
+                                topLeft = Offset(x, 0f),
+                                size = Size(segWidth, size.height)
+                            )
+                            x += segWidth
+                        }
+                    }
                 }
+            } else {
+                Text(
+                    text = "合計再生時間が0分のため、時間割合は算出対象外です。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                devices.take(5).forEachIndexed { idx, item ->
-                    val pct = item.totalMsPlayed * 100.0 / totalMs
+                shares.forEachIndexed { idx, item ->
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -391,7 +457,7 @@ fun DeviceBreakdownCard(
                                 modifier = Modifier
                                     .size(10.dp)
                                     .clip(CircleShape)
-                                    .background(palette[idx % palette.size])
+                                    .background(DEVICE_PALETTE[idx % DEVICE_PALETTE.size])
                             )
                             Text(
                                 text = deviceFamilyLabel(item.deviceFamily),
@@ -399,8 +465,15 @@ fun DeviceBreakdownCard(
                                 fontWeight = FontWeight.Medium
                             )
                         }
+                        val share = item.timeShare
+                        val detailText = if (share != null) {
+                            val pct = share * 100.0
+                            String.format(Locale.US, "%s（%.1f%%・%,d回）", formatHours(item.totalMsPlayed), pct, item.playCount)
+                        } else {
+                            String.format(Locale.US, "0分（割合なし・%,d回）", item.playCount)
+                        }
                         Text(
-                            text = String.format(Locale.US, "%s（%.1f%%）", formatHours(item.totalMsPlayed), pct),
+                            text = detailText,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

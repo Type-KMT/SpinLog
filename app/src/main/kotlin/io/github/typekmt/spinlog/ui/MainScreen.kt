@@ -39,6 +39,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -61,6 +62,7 @@ import io.github.typekmt.spinlog.ui.components.RankingRowCard
 import io.github.typekmt.spinlog.ui.components.TrendBarChartCard
 import io.github.typekmt.spinlog.ui.components.TrendBarEntry
 import io.github.typekmt.spinlog.ui.components.formatHours
+import io.github.typekmt.spinlog.ui.components.formatPeriodScopeCaption
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -89,6 +91,14 @@ fun MainScreen(viewModel: MainViewModel) {
     var trendGranularity by rememberSaveable { mutableStateOf(TrendGranularity.MONTHLY) }
     var showResetDialog by remember { mutableStateOf(false) }
     val isBusy = state.isImporting || state.isClearing
+    val showTabs = state.hasAnyRecords || state.hasImportBatches
+
+    // When batches exist with 0 valid playback records, open Data tab so results, history, and reset are immediately reachable
+    LaunchedEffect(state.hasAnyRecords, state.hasImportBatches) {
+        if (!state.hasAnyRecords && state.hasImportBatches) {
+            selectedTab = MainTab.DATA
+        }
+    }
 
     val filePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -133,7 +143,7 @@ fun MainScreen(viewModel: MainViewModel) {
             )
         },
         bottomBar = {
-            if (state.hasAnyRecords) {
+            if (showTabs) {
                 NavigationBar {
                     MainTab.entries.forEach { tab ->
                         NavigationBarItem(
@@ -147,7 +157,7 @@ fun MainScreen(viewModel: MainViewModel) {
             }
         }
     ) { innerPadding ->
-        if (!state.hasAnyRecords) {
+        if (!showTabs) {
             EmptyOnboardingContent(
                 state = state,
                 isBusy = isBusy,
@@ -158,31 +168,67 @@ fun MainScreen(viewModel: MainViewModel) {
             )
         } else {
             when (selectedTab) {
-                MainTab.OVERVIEW -> OverviewTabContent(
-                    state = state,
-                    viewModel = viewModel,
-                    onOpenRankings = { selectedTab = MainTab.RANKINGS },
-                    onOpenTrends = { selectedTab = MainTab.TRENDS },
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(innerPadding)
-                )
-                MainTab.TRENDS -> TrendsTabContent(
-                    state = state,
-                    viewModel = viewModel,
-                    granularity = trendGranularity,
-                    onGranularityChange = { trendGranularity = it },
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(innerPadding)
-                )
-                MainTab.RANKINGS -> RankingsTabContent(
-                    state = state,
-                    viewModel = viewModel,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(innerPadding)
-                )
+                MainTab.OVERVIEW -> {
+                    if (!state.hasAnyRecords) {
+                        NoRecordsWithBatchesCard(
+                            onOpenData = { selectedTab = MainTab.DATA },
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(innerPadding)
+                        )
+                    } else {
+                        OverviewTabContent(
+                            state = state,
+                            viewModel = viewModel,
+                            onOpenArtistRankings = {
+                                viewModel.selectRankingCategory(RankingCategory.ARTISTS)
+                                selectedTab = MainTab.RANKINGS
+                            },
+                            onOpenTrends = { selectedTab = MainTab.TRENDS },
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(innerPadding)
+                        )
+                    }
+                }
+                MainTab.TRENDS -> {
+                    if (!state.hasAnyRecords) {
+                        NoRecordsWithBatchesCard(
+                            onOpenData = { selectedTab = MainTab.DATA },
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(innerPadding)
+                        )
+                    } else {
+                        TrendsTabContent(
+                            state = state,
+                            viewModel = viewModel,
+                            granularity = trendGranularity,
+                            onGranularityChange = { trendGranularity = it },
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(innerPadding)
+                        )
+                    }
+                }
+                MainTab.RANKINGS -> {
+                    if (!state.hasAnyRecords) {
+                        NoRecordsWithBatchesCard(
+                            onOpenData = { selectedTab = MainTab.DATA },
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(innerPadding)
+                        )
+                    } else {
+                        RankingsTabContent(
+                            state = state,
+                            viewModel = viewModel,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(innerPadding)
+                        )
+                    }
+                }
                 MainTab.DATA -> DataTabContent(
                     state = state,
                     isBusy = isBusy,
@@ -200,7 +246,7 @@ fun MainScreen(viewModel: MainViewModel) {
         AlertDialog(
             onDismissRequest = { showResetDialog = false },
             title = { Text("取り込みデータを初期化しますか？") },
-            text = { Text("端末内DBに保存された再生履歴をすべて削除します。元のZIPファイルは削除されません。") },
+            text = { Text("端末内DBに保存された再生履歴および取り込み履歴をすべて削除します。元のZIPファイルは削除されません。") },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -217,6 +263,43 @@ fun MainScreen(viewModel: MainViewModel) {
                 }
             }
         )
+    }
+}
+
+@Composable
+private fun NoRecordsWithBatchesCard(
+    onOpenData: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier.padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = MaterialTheme.shapes.extraLarge,
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+            )
+        ) {
+            Column(
+                modifier = Modifier.padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "表示できる再生履歴がありません",
+                    style = MaterialTheme.typography.titleMedium
+                )
+                Text(
+                    text = "取り込み履歴はありますが、有効な再生レコードが0件です。データタブから取り込み結果の確認、再取り込み、または初期化を行えます。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Button(onClick = onOpenData, shape = RoundedCornerShape(50)) {
+                    Text("データ管理を開く")
+                }
+            }
+        }
     }
 }
 
@@ -283,10 +366,17 @@ private fun EmptyOnboardingContent(
 private fun OverviewTabContent(
     state: MainUiState,
     viewModel: MainViewModel,
-    onOpenRankings: () -> Unit,
+    onOpenArtistRankings: () -> Unit,
     onOpenTrends: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val scopeCaption = formatPeriodScopeCaption(
+        periodSelection = state.periodSelection,
+        effectiveFilter = state.filter,
+        archiveEarliestEpochMs = state.archiveEarliestEpochMs,
+        archiveLatestEpochMs = state.archiveLatestEpochMs
+    )
+
     LazyColumn(
         modifier = modifier,
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
@@ -309,7 +399,8 @@ private fun OverviewTabContent(
             PeriodSelectorStrip(
                 selected = state.periodSelection,
                 availableYears = state.availableYears,
-                onSelect = viewModel::selectPeriod
+                onSelect = viewModel::selectPeriod,
+                scopeCaption = scopeCaption
             )
         }
 
@@ -327,7 +418,7 @@ private fun OverviewTabContent(
                 HeroSummaryCard(
                     summary = summary,
                     periodSelection = state.periodSelection,
-                    zoneId = state.filter.zoneId
+                    scopeCaption = scopeCaption
                 )
             }
             item {
@@ -363,9 +454,9 @@ private fun OverviewTabContent(
             }
         }
 
-        if (state.deviceBreakdown.isNotEmpty()) {
+        if (state.deviceShares.isNotEmpty()) {
             item {
-                DeviceBreakdownCard(devices = state.deviceBreakdown)
+                DeviceBreakdownCard(shares = state.deviceShares)
             }
         }
 
@@ -380,7 +471,7 @@ private fun OverviewTabContent(
                         text = "Top 5 アーティスト",
                         style = MaterialTheme.typography.titleMedium
                     )
-                    TextButton(onClick = onOpenRankings) {
+                    TextButton(onClick = onOpenArtistRankings) {
                         Text("すべて見る")
                     }
                 }
@@ -411,6 +502,13 @@ private fun TrendsTabContent(
     onGranularityChange: (TrendGranularity) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val scopeCaption = formatPeriodScopeCaption(
+        periodSelection = state.periodSelection,
+        effectiveFilter = state.filter,
+        archiveEarliestEpochMs = state.archiveEarliestEpochMs,
+        archiveLatestEpochMs = state.archiveLatestEpochMs
+    )
+
     val entries = remember(state.yearlyTrends, state.monthlyTrends, granularity) {
         when (granularity) {
             TrendGranularity.YEARLY -> state.yearlyTrends.map { b ->
@@ -441,7 +539,8 @@ private fun TrendsTabContent(
             PeriodSelectorStrip(
                 selected = state.periodSelection,
                 availableYears = state.availableYears,
-                onSelect = viewModel::selectPeriod
+                onSelect = viewModel::selectPeriod,
+                scopeCaption = scopeCaption
             )
         }
 
@@ -539,6 +638,12 @@ private fun RankingsTabContent(
     viewModel: MainViewModel,
     modifier: Modifier = Modifier
 ) {
+    val scopeCaption = formatPeriodScopeCaption(
+        periodSelection = state.periodSelection,
+        effectiveFilter = state.filter,
+        archiveEarliestEpochMs = state.archiveEarliestEpochMs,
+        archiveLatestEpochMs = state.archiveLatestEpochMs
+    )
     val items = state.activeRankings
     val maxMetric = items.firstOrNull()?.let {
         if (state.rankingSortMetric == RankingSortMetric.BY_TIME) it.totalMsPlayed else it.playCount.toLong()
@@ -553,7 +658,8 @@ private fun RankingsTabContent(
             PeriodSelectorStrip(
                 selected = state.periodSelection,
                 availableYears = state.availableYears,
-                onSelect = viewModel::selectPeriod
+                onSelect = viewModel::selectPeriod,
+                scopeCaption = scopeCaption
             )
         }
 
@@ -672,14 +778,16 @@ private fun DataTabContent(
                             onClick = onImportClick,
                             shape = RoundedCornerShape(50)
                         ) {
-                            Text("新しい ZIP で更新（マージ）")
+                            Text(if (state.hasAnyRecords) "新しい ZIP で更新（マージ）" else "ZIP / JSON を取り込む")
                         }
-                        OutlinedButton(
-                            enabled = !isBusy,
-                            onClick = onResetRequest,
-                            shape = RoundedCornerShape(50)
-                        ) {
-                            Text("初期化")
+                        if (state.hasAnyRecords || state.hasImportBatches) {
+                            OutlinedButton(
+                                enabled = !isBusy,
+                                onClick = onResetRequest,
+                                shape = RoundedCornerShape(50)
+                            ) {
+                                Text("初期化")
+                            }
                         }
                     }
                 }

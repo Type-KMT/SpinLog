@@ -2,6 +2,7 @@ package io.github.typekmt.spinlog.core
 
 import io.github.typekmt.spinlog.core.analytics.SpinLogAnalytics
 import io.github.typekmt.spinlog.core.model.AnalyticsFilter
+import io.github.typekmt.spinlog.core.model.DeviceBreakdownItem
 import io.github.typekmt.spinlog.core.model.DeviceFamily
 import io.github.typekmt.spinlog.core.model.MediaType
 import io.github.typekmt.spinlog.core.model.NormalizedPlaybackRecord
@@ -9,6 +10,8 @@ import io.github.typekmt.spinlog.core.model.PeriodSelection
 import io.github.typekmt.spinlog.core.parser.SpotifyHistoryParser
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
@@ -133,6 +136,104 @@ class Phase2DashboardAnalyticsTest {
         val missingYear = SpinLogAnalytics.computeDashboard(records, filter, PeriodSelection.SpecificYear(2019))
         assertEquals(PeriodSelection.AllTime, missingYear.periodSelection)
         assertEquals(4, missingYear.summary.totalPlays)
+    }
+
+    @Test
+    fun periodBounds_usesExact365DaysAcrossLeapYear_andRemainsIndependentOfMediaFilters() = runTest {
+        // Leap year 2024 has 366 days: 2024-12-31 minus 365 days = 2024-01-01 (excludes 2023-12-31)
+        val leapEnd = Instant.parse("2024-12-31T00:00:00Z").toEpochMilli()
+        val (leapStart, resolvedEnd) = SpinLogAnalytics.resolvePeriodBounds(
+            selection = PeriodSelection.Last365Days,
+            archiveLatestEpochMs = leapEnd,
+            zoneId = ZoneOffset.UTC
+        )
+        assertEquals(Instant.parse("2024-01-01T00:00:00Z").toEpochMilli(), leapStart)
+        assertEquals(leapEnd, resolvedEnd)
+
+        // Archive latest is a 2026 podcast; 2025 has only a short (<30s) track; 2024 has a normal track
+        val json = """
+            [
+              {"ts":"2024-06-01T00:00:00Z","platform":"android","ms_played":180000,"master_metadata_track_name":"Track 24","master_metadata_album_artist_name":"Artist 24","spotify_track_uri":"spotify:track:t24"},
+              {"ts":"2025-05-01T00:00:00Z","platform":"android","ms_played":10000,"master_metadata_track_name":"Short 25","master_metadata_album_artist_name":"Artist 25","spotify_track_uri":"spotify:track:t25"},
+              {"ts":"2026-06-01T00:00:00Z","platform":"android","ms_played":600000,"episode_name":"Pod 26","episode_show_name":"Show 26","spotify_episode_uri":"spotify:episode:e26"}
+            ]
+        """.trimIndent()
+        val records = parseRecords(json)
+        val filterDefault = AnalyticsFilter(minMsPlayed = 30_000L, includePodcasts = false, zoneId = ZoneOffset.UTC)
+
+        // Last30Days stays anchored to 2026-06-01 even though podcasts are excluded (must NOT shift to 2024)
+        val last30Excluded = SpinLogAnalytics.computeDashboard(records, filterDefault, PeriodSelection.Last30Days)
+        assertEquals(Instant.parse("2026-06-01T00:00:00Z").toEpochMilli(), last30Excluded.archiveLatestEpochMs)
+        assertEquals(Instant.parse("2026-05-02T00:00:00Z").toEpochMilli(), last30Excluded.effectiveFilter.startEpochMs)
+        assertEquals(0, last30Excluded.summary.totalPlays)
+        assertEquals(listOf(2026, 2025, 2024), last30Excluded.availableYears)
+
+        // Selecting 2025 (exists in archive, but 0 plays >= 30s) must keep SpecificYear(2025) with 0 plays
+        val year2025Zero = SpinLogAnalytics.computeDashboard(records, filterDefault, PeriodSelection.SpecificYear(2025))
+        assertEquals(PeriodSelection.SpecificYear(2025), year2025Zero.periodSelection)
+        assertEquals(0, year2025Zero.summary.totalPlays)
+    }
+
+    @Test
+    fun analyticsKeys_preventDelimiterAndBlankUriCollisions_andAlignSummaryWithRankings() = runTest {
+        val json = """
+            [
+              {"ts":"2026-01-01T00:00:00Z","platform":"android","ms_played":120000,"master_metadata_track_name":"C","master_metadata_album_artist_name":"A|B","master_metadata_album_album_name":"C","spotify_track_uri":"   "},
+              {"ts":"2026-01-01T00:05:00Z","platform":"android","ms_played":120000,"master_metadata_track_name":"B|C","master_metadata_album_artist_name":"A","master_metadata_album_album_name":"B|C","spotify_track_uri":""},
+              {"ts":"2026-01-01T00:10:00Z","platform":"android","ms_played":120000,"master_metadata_track_name":"  Same Track ","master_metadata_album_artist_name":"  Band X ","master_metadata_album_album_name":"  Album Z ","spotify_track_uri":null},
+              {"ts":"2026-01-01T00:15:00Z","platform":"android","ms_played":120000,"master_metadata_track_name":"same track","master_metadata_album_artist_name":"band x","master_metadata_album_album_name":"album z","spotify_track_uri":null}
+            ]
+        """.trimIndent()
+        val records = parseRecords(json)
+
+        // Verify delimiter & blank URI records produce distinct item & album keys
+        assertNotEquals(records[0].stableItemKey, records[1].stableItemKey)
+        assertNotEquals(records[0].stableAlbumKey, records[1].stableAlbumKey)
+        // Verify case/whitespace variants unify identically
+        assertEquals(records[2].stableItemKey, records[3].stableItemKey)
+        assertEquals(records[2].stableCreatorKey, records[3].stableCreatorKey)
+        assertEquals(records[2].stableAlbumKey, records[3].stableAlbumKey)
+
+        val report = SpinLogAnalytics.computeDashboard(
+            records = records,
+            baseFilter = AnalyticsFilter(zoneId = ZoneOffset.UTC),
+            periodSelection = PeriodSelection.AllTime
+        )
+        // Summary unique counts must match exact ranking bucket counts
+        assertEquals(3, report.summary.uniqueTitles)
+        assertEquals(3, report.topTracks.size)
+        assertEquals(3, report.summary.uniqueCreators)
+        assertEquals(3, report.topArtists.size)
+        assertEquals(3, report.summary.uniqueAlbums)
+        assertEquals(3, report.topAlbums.size)
+    }
+
+    @Test
+    fun deviceShares_preservesAll6PlusDevices_exactTinyRatios_andZeroTotalMs() {
+        val sevenDevices = listOf(
+            DeviceBreakdownItem(DeviceFamily.ANDROID, 100, 600_000L),
+            DeviceBreakdownItem(DeviceFamily.WINDOWS, 50, 250_000L),
+            DeviceBreakdownItem(DeviceFamily.PLAYSTATION, 20, 100_000L),
+            DeviceBreakdownItem(DeviceFamily.IOS, 10, 30_000L),
+            DeviceBreakdownItem(DeviceFamily.TV, 5, 15_000L),
+            DeviceBreakdownItem(DeviceFamily.WEB, 2, 4_000L),
+            DeviceBreakdownItem(DeviceFamily.LINUX, 1, 1_000L) // exact 0.1%
+        )
+        val shares = SpinLogAnalytics.computeDeviceShares(sevenDevices)
+        assertEquals(7, shares.size)
+        assertEquals(1.0, shares.sumOf { it.timeShare!! }, 1e-9)
+        assertEquals(0.001, shares.last().timeShare!!, 1e-9)
+
+        // Total playback time == 0ms
+        val zeroMsDevices = listOf(
+            DeviceBreakdownItem(DeviceFamily.ANDROID, 3, 0L),
+            DeviceBreakdownItem(DeviceFamily.WINDOWS, 2, 0L)
+        )
+        val zeroShares = SpinLogAnalytics.computeDeviceShares(zeroMsDevices)
+        assertEquals(2, zeroShares.size)
+        assertNull(zeroShares[0].timeShare)
+        assertNull(zeroShares[1].timeShare)
+        assertEquals(3, zeroShares[0].playCount)
     }
 
     @Test
