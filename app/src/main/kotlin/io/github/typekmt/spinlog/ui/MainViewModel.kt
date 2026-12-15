@@ -13,6 +13,7 @@ import io.github.typekmt.spinlog.core.model.DeepDiveTarget
 import io.github.typekmt.spinlog.core.model.DeviceBreakdownItem
 import io.github.typekmt.spinlog.core.model.DeviceFamily
 import io.github.typekmt.spinlog.core.model.DeviceShareRow
+import io.github.typekmt.spinlog.core.model.ListeningInsightsReport
 import io.github.typekmt.spinlog.core.model.MonthlyBucket
 import io.github.typekmt.spinlog.core.model.PeriodSelection
 import io.github.typekmt.spinlog.core.model.PrivacySettings
@@ -33,6 +34,7 @@ import io.github.typekmt.spinlog.data.local.SpinLogDatabase
 import io.github.typekmt.spinlog.data.preferences.PrivacyPreferences
 import io.github.typekmt.spinlog.data.repository.ImportOutcome
 import io.github.typekmt.spinlog.data.repository.SpinLogRepository
+import io.github.typekmt.spinlog.ui.export.WrappedImageRenderer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -47,6 +49,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.OutputStream
 import java.util.concurrent.atomic.AtomicLong
 
 sealed interface ArtworkUiState {
@@ -91,7 +94,11 @@ data class MainUiState(
     val artworkCacheCount: Int = 0,
     val artworkResidualFileCount: Int = 0,
     val artworkCacheListingFailed: Boolean = false,
-    val artworkCacheErrorMessage: String? = null
+    val artworkCacheErrorMessage: String? = null,
+    val insights: ListeningInsightsReport? = null,
+    val isExportingWrapped: Boolean = false,
+    val wrappedExportMessage: String? = null,
+    val wrappedExportError: String? = null
 ) {
     val hasImportBatches: Boolean
         get() = importBatches.isNotEmpty()
@@ -132,6 +139,7 @@ class MainViewModel internal constructor(
     private val deepDiveStackFlow = MutableStateFlow<List<DeepDiveTarget>>(emptyList())
     private val importStatusFlow = MutableStateFlow(ImportStatus())
     private val artworkStatusFlow = MutableStateFlow(ArtworkStatus())
+    private val wrappedExportStatusFlow = MutableStateFlow(WrappedExportStatus())
 
     private val artworkRequestSeq = AtomicLong(0L)
     private var artworkLoadJob: Job? = null
@@ -165,6 +173,7 @@ class MainViewModel internal constructor(
             }
             if (deepDiveStack.isNotEmpty()) {
                 deepDiveStackFlow.value = emptyList()
+                wrappedExportStatusFlow.value = WrappedExportStatus()
             }
             AnalyticsSnapshot(
                 hasAnyRecords = false,
@@ -174,7 +183,8 @@ class MainViewModel internal constructor(
                 timelineQuery = timelineCfg.query,
                 timelinePage = null,
                 deepDiveTarget = null,
-                deepDiveReport = null
+                deepDiveReport = null,
+                insights = null
             )
         } else {
             val sortByTime = config.rankingSortMetric == RankingSortMetric.BY_TIME
@@ -213,6 +223,13 @@ class MainViewModel internal constructor(
                     topSubItemsLimit = DEEP_DIVE_TOP_ITEMS_LIMIT
                 )
             }
+            val insights = SpinLogAnalytics.computeInsights(
+                records = records,
+                baseFilter = config.filter,
+                periodSelection = report.periodSelection,
+                rediscoveryLimit = INSIGHTS_LIST_LIMIT,
+                lowSkipLimit = INSIGHTS_LIST_LIMIT
+            )
             AnalyticsSnapshot(
                 hasAnyRecords = true,
                 config = config.copy(periodSelection = report.periodSelection),
@@ -221,18 +238,26 @@ class MainViewModel internal constructor(
                 timelineQuery = timelineCfg.query,
                 timelinePage = timelinePage,
                 deepDiveTarget = activeTarget,
-                deepDiveReport = deepDiveReport
+                deepDiveReport = deepDiveReport,
+                insights = insights
             )
         }
     }.flowOn(Dispatchers.Default)
+
+    private val combinedAuxStatusFlow = combine(
+        artworkStatusFlow,
+        wrappedExportStatusFlow
+    ) { artworkStatus, wrappedStatus ->
+        artworkStatus to wrappedStatus
+    }
 
     val uiState: StateFlow<MainUiState> = combine(
         analyticsFlow,
         repository.observeImportBatches(),
         importStatusFlow,
         privacyPreferences.settings,
-        artworkStatusFlow
-    ) { analytics, batches, status, privacy, artworkStatus ->
+        combinedAuxStatusFlow
+    ) { analytics, batches, status, privacy, (artworkStatus, wrappedStatus) ->
         val report = analytics.report
         val expectedArtworkUri = analytics.deepDiveReport?.primarySpotifyUri
         val visibleArtwork = when {
@@ -275,7 +300,11 @@ class MainViewModel internal constructor(
             artworkCacheCount = artworkStatus.cacheCount,
             artworkResidualFileCount = artworkStatus.residualDiskFileCount,
             artworkCacheListingFailed = artworkStatus.cacheListingFailed,
-            artworkCacheErrorMessage = artworkStatus.cacheErrorMessage
+            artworkCacheErrorMessage = artworkStatus.cacheErrorMessage,
+            insights = analytics.insights,
+            isExportingWrapped = wrappedStatus.isExporting,
+            wrappedExportMessage = wrappedStatus.message,
+            wrappedExportError = wrappedStatus.error
         )
     }.stateIn(
         scope = viewModelScope,
@@ -621,6 +650,62 @@ class MainViewModel internal constructor(
         }
     }
 
+
+    fun exportWrappedImage(uri: Uri) {
+        val currentState = uiState.value
+        if (currentState.isBusy || wrappedExportStatusFlow.value.isExporting) return
+        val cardData = WrappedImageRenderer.buildCardData(currentState)
+        if (cardData == null) {
+            wrappedExportStatusFlow.value = WrappedExportStatus(
+                error = "書き出せる集計データがありません。"
+            )
+            return
+        }
+        viewModelScope.launch {
+            wrappedExportStatusFlow.value = WrappedExportStatus(isExporting = true)
+            try {
+                val stream = getApplication<Application>().contentResolver.openOutputStream(uri)
+                if (stream == null) {
+                    wrappedExportStatusFlow.value = WrappedExportStatus(
+                        error = "保存先ファイルを開けませんでした。"
+                    )
+                    return@launch
+                }
+                WrappedImageRenderer.exportWrappedPngToStream(cardData, stream)
+                wrappedExportStatusFlow.value = WrappedExportStatus(
+                    message = "Wrapped画像（PNG）を端末内に保存しました。"
+                )
+            } catch (e: CancellationException) {
+                wrappedExportStatusFlow.value = WrappedExportStatus()
+                throw e
+            } catch (_: Exception) {
+                wrappedExportStatusFlow.value = WrappedExportStatus(
+                    error = "Wrapped画像の書き出しに失敗しました。"
+                )
+            }
+        }
+    }
+
+    internal suspend fun exportWrappedPngToStream(outputStream: OutputStream): Boolean {
+        val cardData = WrappedImageRenderer.buildCardData(uiState.value) ?: return false
+        wrappedExportStatusFlow.value = WrappedExportStatus(isExporting = true)
+        return try {
+            WrappedImageRenderer.exportWrappedPngToStream(cardData, outputStream)
+            wrappedExportStatusFlow.value = WrappedExportStatus(
+                message = "Wrapped画像（PNG）を端末内に保存しました。"
+            )
+            true
+        } catch (e: CancellationException) {
+            wrappedExportStatusFlow.value = WrappedExportStatus()
+            throw e
+        } catch (_: Exception) {
+            wrappedExportStatusFlow.value = WrappedExportStatus(
+                error = "Wrapped画像の書き出しに失敗しました。"
+            )
+            false
+        }
+    }
+
     private suspend fun refreshArtworkCacheStatus() {
         val status = artworkRepository.getCacheStatus()
         val statusErr = when {
@@ -701,6 +786,12 @@ class MainViewModel internal constructor(
         val cacheErrorMessage: String? = null
     )
 
+    private data class WrappedExportStatus(
+        val isExporting: Boolean = false,
+        val message: String? = null,
+        val error: String? = null
+    )
+
     private data class AnalyticsSnapshot(
         val hasAnyRecords: Boolean,
         val config: AnalyticsQueryConfig,
@@ -709,7 +800,8 @@ class MainViewModel internal constructor(
         val timelineQuery: TimelineQuery,
         val timelinePage: TimelinePage?,
         val deepDiveTarget: DeepDiveTarget?,
-        val deepDiveReport: DeepDiveReport?
+        val deepDiveReport: DeepDiveReport?,
+        val insights: ListeningInsightsReport?
     )
 
     companion object {
@@ -717,5 +809,6 @@ class MainViewModel internal constructor(
         private const val TIMELINE_PAGE_SIZE = 100
         private const val DEEP_DIVE_RECENT_LIMIT = 50
         private const val DEEP_DIVE_TOP_ITEMS_LIMIT = 20
+        private const val INSIGHTS_LIST_LIMIT = 10
     }
 }

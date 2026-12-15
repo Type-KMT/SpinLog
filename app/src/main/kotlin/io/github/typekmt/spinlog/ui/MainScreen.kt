@@ -23,6 +23,7 @@ import androidx.compose.material.icons.rounded.BarChart
 import androidx.compose.material.icons.rounded.Dashboard
 import androidx.compose.material.icons.rounded.Leaderboard
 import androidx.compose.material.icons.rounded.Storage
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -64,6 +65,10 @@ import io.github.typekmt.spinlog.ui.components.DeviceBreakdownCard
 import io.github.typekmt.spinlog.ui.components.TimelineTabContent
 import io.github.typekmt.spinlog.ui.components.FilterChipRow
 import io.github.typekmt.spinlog.ui.components.HeroSummaryCard
+import io.github.typekmt.spinlog.ui.components.ListeningClockCard
+import io.github.typekmt.spinlog.ui.components.LowSkipFavoritesCard
+import io.github.typekmt.spinlog.ui.components.RediscoveryCard
+import io.github.typekmt.spinlog.ui.components.WeekdayHourHeatmapCard
 import io.github.typekmt.spinlog.ui.components.MetricStatGrid
 import io.github.typekmt.spinlog.ui.components.PeriodSelectorStrip
 import io.github.typekmt.spinlog.ui.components.RankingRowCard
@@ -173,6 +178,18 @@ fun MainScreen(viewModel: MainViewModel) {
         filePickerLauncher.launch(
             arrayOf("application/zip", "application/json", "application/octet-stream", "*/*")
         )
+    }
+
+    val wrappedExportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("image/png")
+    ) { uri: Uri? ->
+        if (uri != null) {
+            viewModel.exportWrappedImage(uri)
+        }
+    }
+
+    val launchWrappedExport = {
+        wrappedExportLauncher.launch("spinlog_wrapped.png")
     }
 
     val activeDeepDive = state.deepDiveReport
@@ -295,6 +312,7 @@ fun MainScreen(viewModel: MainViewModel) {
                                 selectedTab = MainTab.RANKINGS
                             },
                             onOpenTrends = { selectedTab = MainTab.TRENDS },
+                            onExportWrapped = launchWrappedExport,
                             modifier = Modifier
                                 .fillMaxSize()
                                 .padding(innerPadding)
@@ -524,6 +542,7 @@ private fun OverviewTabContent(
     viewModel: MainViewModel,
     onOpenArtistRankings: () -> Unit,
     onOpenTrends: () -> Unit,
+    onExportWrapped: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val scopeCaption = formatPeriodScopeCaption(
@@ -579,6 +598,55 @@ private fun OverviewTabContent(
             }
             item {
                 MetricStatGrid(summary = summary)
+            }
+            item {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = MaterialTheme.shapes.extraLarge,
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.secondaryContainer
+                    )
+                ) {
+                    Column(
+                        modifier = Modifier.padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Wrapped シェア画像（端末内生成）",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                        Text(
+                            text = "選択中の期間のサマリーと Top 5 を端末内だけで PNG 画像として書き出します（外部送信・個人情報なし）。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f)
+                        )
+                        Button(
+                            enabled = !state.isBusy && !state.isExportingWrapped,
+                            onClick = onExportWrapped,
+                            shape = RoundedCornerShape(50)
+                        ) {
+                            Icon(imageVector = Icons.Rounded.Image, contentDescription = null)
+                            Spacer(modifier = Modifier.padding(horizontal = 4.dp))
+                            Text(if (state.isExportingWrapped) "書き出し中…" else "Wrapped PNG を書き出す")
+                        }
+                        state.wrappedExportMessage?.let { msg ->
+                            Text(
+                                text = msg,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        state.wrappedExportError?.let { err ->
+                            Text(
+                                text = err,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    }
+                }
             }
         }
 
@@ -789,6 +857,27 @@ private fun TrendsTabContent(
                         )
                     }
                 }
+            }
+        }
+
+        state.insights?.let { insights ->
+            item {
+                ListeningClockCard(insights = insights)
+            }
+            item {
+                WeekdayHourHeatmapCard(insights = insights)
+            }
+            item {
+                RediscoveryCard(
+                    insights = insights,
+                    onOpenDeepDive = viewModel::openDeepDive
+                )
+            }
+            item {
+                LowSkipFavoritesCard(
+                    insights = insights,
+                    onOpenDeepDive = viewModel::openDeepDive
+                )
             }
         }
 

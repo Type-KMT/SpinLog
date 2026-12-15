@@ -319,3 +319,71 @@ data class TimelinePage(
     val hasMore: Boolean
         get() = totalMatchedCount > items.size
 }
+
+data class HourlyBucket(
+    val hour: Int,
+    val playCount: Int,
+    val totalMsPlayed: Long
+) {
+    val totalHours: Double
+        get() = totalMsPlayed / 3_600_000.0
+}
+
+/**
+ * Single cell in the 7x24 weekday-by-hour listening heatmap.
+ * [dayOfWeekIso] follows ISO-8601 (1 = Monday .. 7 = Sunday); [hour] is 0..23.
+ */
+data class WeekdayHourCell(
+    val dayOfWeekIso: Int,
+    val hour: Int,
+    val playCount: Int,
+    val totalMsPlayed: Long
+)
+
+data class RediscoveryItem(
+    val key: String,
+    val title: String,
+    val subtitle: String?,
+    val spotifyUri: String?,
+    val playCount: Int,
+    val totalMsPlayed: Long,
+    val lastPlayedEpochMs: Long,
+    val daysSinceLastPlay: Int
+) {
+    val totalHours: Double
+        get() = totalMsPlayed / 3_600_000.0
+}
+
+data class LowSkipFavoriteItem(
+    val key: String,
+    val title: String,
+    val subtitle: String?,
+    val spotifyUri: String?,
+    val playCount: Int,
+    val knownSkipCount: Int,
+    val skipCount: Int,
+    val totalMsPlayed: Long
+) {
+    val skipRate: Double
+        get() = if (knownSkipCount > 0) skipCount.toDouble() / knownSkipCount.toDouble() else 1.0
+
+    val totalHours: Double
+        get() = totalMsPlayed / 3_600_000.0
+}
+
+data class ListeningInsightsReport(
+    val periodSelection: PeriodSelection,
+    val effectiveFilter: AnalyticsFilter,
+    val archiveLatestEpochMs: Long?,
+    val hourlyBuckets: List<HourlyBucket>,
+    val peakHour: Int?,
+    val nightOwlShare: Double?,
+    val morningShare: Double?,
+    val weekdayHourMatrix: List<WeekdayHourCell>,
+    val peakWeekdayIso: Int?,
+    val maxHeatmapCellMsPlayed: Long,
+    val rediscoveryGapDays: Int,
+    val rediscoveryTracks: List<RediscoveryItem>,
+    val minPlaysForLowSkip: Int,
+    val lowSkipFavorites: List<LowSkipFavoriteItem>
+)

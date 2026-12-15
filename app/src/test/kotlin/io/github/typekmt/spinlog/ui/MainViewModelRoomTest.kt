@@ -670,4 +670,46 @@ class MainViewModelRoomTest {
                 cacheDir.deleteRecursively()
             }
         }
+
+    @Test
+    fun viewModel_computesPhase4Insights_andExportsWrappedPngLocally() = runBlocking(Dispatchers.Default) {
+        val json = """
+            [
+              {"ts":"2025-01-01T14:00:00Z","platform":"android","ms_played":200000,"master_metadata_track_name":"Old Favorite","master_metadata_album_artist_name":"Artist P4","master_metadata_album_album_name":"Album P4","spotify_track_uri":"spotify:track:p4old11111111111111111","skipped":false},
+              {"ts":"2025-01-02T14:00:00Z","platform":"android","ms_played":200000,"master_metadata_track_name":"Old Favorite","master_metadata_album_artist_name":"Artist P4","master_metadata_album_album_name":"Album P4","spotify_track_uri":"spotify:track:p4old11111111111111111","skipped":false},
+              {"ts":"2025-01-03T14:00:00Z","platform":"android","ms_played":200000,"master_metadata_track_name":"Old Favorite","master_metadata_album_artist_name":"Artist P4","master_metadata_album_album_name":"Album P4","spotify_track_uri":"spotify:track:p4old11111111111111111","skipped":false},
+              {"ts":"2025-01-04T14:00:00Z","platform":"android","ms_played":200000,"master_metadata_track_name":"Old Favorite","master_metadata_album_artist_name":"Artist P4","master_metadata_album_album_name":"Album P4","spotify_track_uri":"spotify:track:p4old11111111111111111","skipped":false},
+              {"ts":"2025-01-05T14:00:00Z","platform":"android","ms_played":200000,"master_metadata_track_name":"Old Favorite","master_metadata_album_artist_name":"Artist P4","master_metadata_album_album_name":"Album P4","spotify_track_uri":"spotify:track:p4old11111111111111111","skipped":false},
+              {"ts":"2025-10-01T14:00:00Z","platform":"android","ms_played":180000,"master_metadata_track_name":"Recent Anchor","master_metadata_album_artist_name":"Artist P4","master_metadata_album_album_name":"Album P4","spotify_track_uri":"spotify:track:p4new11111111111111111","skipped":false}
+            ]
+        """.trimIndent()
+        val zipBytes = buildZip(
+            mapOf("Spotify Extended Streaming History/Streaming_History_Audio_2025_0.json" to json.toByteArray(StandardCharsets.UTF_8))
+        )
+        repository.importFromStream(ByteArrayInputStream(zipBytes), "phase4_vm.zip", isZip = true)
+
+        val state = withTimeout(5_000L) {
+            viewModel.uiState.first { it.hasAnyRecords && it.insights != null }
+        }
+        val insights = state.insights!!
+        assertEquals(24, insights.hourlyBuckets.size)
+        assertEquals(168, insights.weekdayHourMatrix.size)
+        assertNotNull(insights.peakHour)
+        assertNotNull(insights.peakWeekdayIso)
+        assertEquals("Old Favorite", insights.rediscoveryTracks.single().title)
+        assertEquals("Old Favorite", insights.lowSkipFavorites.single().title)
+        assertEquals(0.0, insights.lowSkipFavorites.single().skipRate, 1e-6)
+
+        val out = ByteArrayOutputStream()
+        assertTrue(viewModel.exportWrappedPngToStream(out))
+        val exportedBytes = out.toByteArray()
+        assertTrue(exportedBytes.size > 100)
+        assertEquals(0x89.toByte(), exportedBytes[0])
+
+        val afterExport = withTimeout(5_000L) {
+            viewModel.uiState.first { it.wrappedExportMessage != null }
+        }
+        assertNull(afterExport.wrappedExportError)
+        assertNotNull(afterExport.wrappedExportMessage)
+    }
 }
