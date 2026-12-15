@@ -40,6 +40,24 @@ class SpotifyHistoryParserAndAnalyticsTest {
         return baos.toByteArray()
     }
 
+    private fun findSignatureOffset(bytes: ByteArray, sig: ByteArray, occurrence: Int = 1): Int {
+        var found = 0
+        for (i in 0..(bytes.size - sig.size)) {
+            var match = true
+            for (j in sig.indices) {
+                if (bytes[i + j] != sig[j]) {
+                    match = false
+                    break
+                }
+            }
+            if (match) {
+                found++
+                if (found == occurrence) return i
+            }
+        }
+        return -1
+    }
+
     @Test
     fun parseZip_readsAudioAndVideo_ignoresPdf_andDiscardsPersonalIdentifiers() = runTest {
         val audioJson = """
@@ -142,15 +160,56 @@ class SpotifyHistoryParserAndAnalyticsTest {
     }
 
     @Test
-    fun recordHasher_preventsDelimiterAndNullEmptyCollisions_andNormalizesTimestamps() = runTest {
+    fun recordHasher_prioritizesValidUri_preventsFallbackCollisions_andAlignsMediaType() = runTest {
         val epoch = Instant.parse("2026-01-01T00:00:00Z").toEpochMilli()
 
-        // Delimiter ambiguity check: ("A|B", "C") vs ("A", "B|C")
+        // Valid Spotify URI takes precedence over mutable metadata (creator/title/album)
+        val hUriOriginal = RecordHasher.computeHash(
+            playedAtEpochMs = epoch,
+            msPlayed = 180_000L,
+            mediaType = MediaType.TRACK,
+            primaryUri = "spotify:track:fakeSameUri",
+            creator = "Original Artist",
+            title = "Original Title",
+            album = "Original Album",
+            platformRaw = "android"
+        )
+        val hUriRenamed = RecordHasher.computeHash(
+            playedAtEpochMs = epoch,
+            msPlayed = 180_000L,
+            mediaType = MediaType.TRACK,
+            primaryUri = "spotify:track:fakeSameUri",
+            creator = "Remastered Artist",
+            title = "Original Title (2026 Remaster)",
+            album = null,
+            platformRaw = "android"
+        )
+        assertEquals(hUriOriginal, hUriRenamed)
+
+        // Different valid URIs with identical metadata must stay distinct
+        val hUriOther = RecordHasher.computeHash(
+            playedAtEpochMs = epoch,
+            msPlayed = 180_000L,
+            mediaType = MediaType.TRACK,
+            primaryUri = "spotify:track:fakeDifferentUri",
+            creator = "Original Artist",
+            title = "Original Title",
+            album = "Original Album",
+            platformRaw = "android"
+        )
+        assertNotEquals(hUriOriginal, hUriOther)
+
+        // Blank URI falls back to metadata rather than colliding with another blank-URI track
+        val hBlankA = RecordHasher.computeHash(epoch, 60_000L, MediaType.TRACK, "   ", "Artist A", "Title A", "Album A", "android")
+        val hBlankB = RecordHasher.computeHash(epoch, 60_000L, MediaType.TRACK, "", "Artist B", "Title B", "Album B", "android")
+        assertNotEquals(hBlankA, hBlankB)
+
+        // URI-absent delimiter ambiguity check: ("A|B", "C") vs ("A", "B|C")
         val h1 = RecordHasher.computeHash(epoch, 60_000L, MediaType.TRACK, null, "A|B", "C", null, "android")
         val h2 = RecordHasher.computeHash(epoch, 60_000L, MediaType.TRACK, null, "A", "B|C", null, "android")
         assertNotEquals(h1, h2)
 
-        // null vs empty string check
+        // URI-absent null vs empty string check
         val hNull = RecordHasher.computeHash(epoch, 60_000L, MediaType.TRACK, null, "Artist", "Title", null, "android")
         val hEmpty = RecordHasher.computeHash(epoch, 60_000L, MediaType.TRACK, null, "Artist", "Title", "", "android")
         assertNotEquals(hNull, hEmpty)
@@ -159,8 +218,8 @@ class SpotifyHistoryParserAndAnalyticsTest {
         val jsonVariants = """
             [
               {"ts": "2026-01-01T00:00:00Z", "ip_addr": "203.0.113.1", "platform": "android", "ms_played": 90000, "master_metadata_track_name": "Same", "master_metadata_album_artist_name": "Band", "spotify_track_uri": "spotify:track:same1"},
-              {"ts": "2026-01-01T00:00:00.000Z", "ip_addr": "198.51.100.2", "platform": "android", "ms_played": 90000, "master_metadata_track_name": "Same", "master_metadata_album_artist_name": "Band", "spotify_track_uri": "spotify:track:same1"},
-              {"ts": "2026-01-01T09:00:00+09:00", "ip_addr": "192.0.2.3", "platform": "android", "ms_played": 90000, "master_metadata_track_name": "Same", "master_metadata_album_artist_name": "Band", "spotify_track_uri": "spotify:track:same1"}
+              {"ts": "2026-01-01T00:00:00.000Z", "ip_addr": "198.51.100.2", "platform": "android", "ms_played": 90000, "master_metadata_track_name": "Same (Edited)", "master_metadata_album_artist_name": "Band", "spotify_track_uri": "spotify:track:same1"},
+              {"ts": "2026-01-01T09:00:00+09:00", "ip_addr": "192.0.2.3", "platform": "android", "ms_played": 90000, "master_metadata_track_name": null, "master_metadata_album_artist_name": null, "spotify_track_uri": "spotify:track:same1"}
             ]
         """.trimIndent()
         val parsed = mutableListOf<NormalizedPlaybackRecord>()
@@ -169,10 +228,71 @@ class SpotifyHistoryParserAndAnalyticsTest {
         assertEquals(parsed[0].recordHash, parsed[1].recordHash)
         assertEquals(parsed[1].recordHash, parsed[2].recordHash)
 
-        // Filename independence: Audio vs Video filename with identical record hashes identically
+        // MediaType alignment: TRACK and VIDEO_TRACK are distinct in classification and analytics, so their hashes stay distinct
         val hAudio = RecordHasher.computeHash(epoch, 60_000L, MediaType.TRACK, "spotify:track:x", "A", "T", "Al", "android")
         val hVideo = RecordHasher.computeHash(epoch, 60_000L, MediaType.VIDEO_TRACK, "spotify:track:x", "A", "T", "Al", "android")
-        assertEquals(hAudio, hVideo)
+        assertNotEquals(hAudio, hVideo)
+    }
+
+    @Test
+    fun parser_comparesCompleteZipVsTruncatedAndMissingCentralDirectoryZips() = runTest {
+        val part1 = """[{"ts":"2026-01-01T00:00:00Z","platform":"android","ms_played":180000,"master_metadata_track_name":"Track 1","spotify_track_uri":"spotify:track:p1"}]"""
+        val part2 = """[{"ts":"2026-01-01T00:05:00Z","platform":"android","ms_played":180000,"master_metadata_track_name":"Track 2","spotify_track_uri":"spotify:track:p2"}]"""
+
+        val completeZip = buildSyntheticZip(
+            linkedMapOf(
+                "Spotify Extended Streaming History/Streaming_History_Audio_2025_part1.json" to part1.toByteArray(StandardCharsets.UTF_8),
+                "Spotify Extended Streaming History/Streaming_History_Audio_2025_part2.json" to part2.toByteArray(StandardCharsets.UTF_8)
+            )
+        )
+
+        // Complete ZIP parses cleanly
+        val okRecords = mutableListOf<NormalizedPlaybackRecord>()
+        val okSummary = parser.parseZipStream(ByteArrayInputStream(completeZip)) { okRecords.addAll(it) }
+        assertEquals(2, okSummary.filesProcessed)
+        assertEquals(2, okRecords.size)
+
+        // Truncated immediately after complete entry #1 (before entry #2 local file header)
+        val secondLocalHeaderOffset = findSignatureOffset(completeZip, byteArrayOf(0x50, 0x4B, 0x03, 0x04), occurrence = 2)
+        assertTrue("Expected 2nd local file header", secondLocalHeaderOffset > 0)
+        val truncatedAfterEntry1 = completeZip.copyOfRange(0, secondLocalHeaderOffset)
+        try {
+            parser.parseZipStream(ByteArrayInputStream(truncatedAfterEntry1)) {}
+            fail("Expected CORRUPTED_ZIP when truncated immediately after complete entry #1")
+        } catch (e: ImportException) {
+            assertEquals(ImportErrorCode.CORRUPTED_ZIP, e.code)
+        }
+
+        // Missing Central Directory and EOCD (truncated right before PK\x01\x02)
+        val centralDirOffset = findSignatureOffset(completeZip, byteArrayOf(0x50, 0x4B, 0x01, 0x02), occurrence = 1)
+        assertTrue("Expected Central Directory header", centralDirOffset > 0)
+        val missingCentralDir = completeZip.copyOfRange(0, centralDirOffset)
+        try {
+            parser.parseZipStream(ByteArrayInputStream(missingCentralDir)) {}
+            fail("Expected CORRUPTED_ZIP when Central Directory & EOCD are missing")
+        } catch (e: ImportException) {
+            assertEquals(ImportErrorCode.CORRUPTED_ZIP, e.code)
+        }
+
+        // Missing EOCD only (truncated right before PK\x05\x06)
+        val eocdOffset = findSignatureOffset(completeZip, byteArrayOf(0x50, 0x4B, 0x05, 0x06), occurrence = 1)
+        assertTrue("Expected EOCD record", eocdOffset > 0)
+        val missingEocd = completeZip.copyOfRange(0, eocdOffset)
+        try {
+            parser.parseZipStream(ByteArrayInputStream(missingEocd)) {}
+            fail("Expected CORRUPTED_ZIP when EOCD is missing")
+        } catch (e: ImportException) {
+            assertEquals(ImportErrorCode.CORRUPTED_ZIP, e.code)
+        }
+
+        // Trailing garbage appended after EOCD
+        val trailingGarbageZip = completeZip + "TRAILING_CORRUPT_BYTES".toByteArray(StandardCharsets.UTF_8)
+        try {
+            parser.parseZipStream(ByteArrayInputStream(trailingGarbageZip)) {}
+            fail("Expected CORRUPTED_ZIP when trailing garbage follows EOCD")
+        } catch (e: ImportException) {
+            assertEquals(ImportErrorCode.CORRUPTED_ZIP, e.code)
+        }
     }
 
     @Test

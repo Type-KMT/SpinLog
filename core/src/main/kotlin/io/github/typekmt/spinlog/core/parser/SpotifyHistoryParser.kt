@@ -1,6 +1,7 @@
 package io.github.typekmt.spinlog.core.parser
 
 import com.google.gson.JsonParseException
+import com.google.gson.Strictness
 import com.google.gson.stream.JsonReader
 import com.google.gson.stream.JsonToken
 import com.google.gson.stream.MalformedJsonException
@@ -25,8 +26,9 @@ import java.util.zip.ZipInputStream
  * Suspend streaming parser for Spotify Extended Streaming History `.zip` archives and `.json` files.
  * - Discards `ip_addr`, `ip_addr_decrypted`, `username`, and `user_agent_decrypted` on the fly.
  * - Cooperates with coroutine cancellation via `ensureActive()` and always rethrows `CancellationException`.
- * - Rejects malformed JSON, trailing garbage, corrupted ZIPs, and ZIPs containing no history files
- *   with sanitized `ImportException` error codes.
+ * - Verifies ZIP structural integrity (drains every entry for CRC-32 validation + verifies Central
+ *   Directory and EOCD record at exact EOF) before returning so truncated/corrupted archives never
+ *   commit partial imports.
  */
 class SpotifyHistoryParser {
 
@@ -39,6 +41,7 @@ class SpotifyHistoryParser {
         var validCount = 0
         var invalidCount = 0
         var skippedNonHistory = 0
+        var localEntryCount = 0
 
         val buffer = ArrayList<NormalizedPlaybackRecord>(batchSize)
         suspend fun emitRecord(record: NormalizedPlaybackRecord) {
@@ -51,12 +54,14 @@ class SpotifyHistoryParser {
             }
         }
 
+        val observer = ZipIntegrityObserverInputStream(BufferedInputStream(inputStream))
+        val drainBuf = ByteArray(8 * 1024)
+
         try {
-            var sawAnyZipEntry = false
-            ZipInputStream(BufferedInputStream(inputStream)).use { zis ->
+            ZipInputStream(observer).use { zis ->
                 var entry = zis.nextEntry
                 while (entry != null) {
-                    sawAnyZipEntry = true
+                    localEntryCount++
                     currentCoroutineContext().ensureActive()
                     if (!entry.isDirectory) {
                         val fileName = entry.name.substringAfterLast('/')
@@ -71,15 +76,26 @@ class SpotifyHistoryParser {
                             invalidCount += entryInvalid
                         } else {
                             skippedNonHistory++
+                            // Drain non-history entries so ZipInputStream validates deflate stream and CRC-32
+                            while (zis.read(drainBuf) != -1) {
+                                currentCoroutineContext().ensureActive()
+                            }
                         }
                     }
                     zis.closeEntry()
                     entry = zis.nextEntry
                 }
+
+                // Drain remaining Central Directory + EOCD bytes to true EOF through the observer
+                while (observer.read(drainBuf) != -1) {
+                    currentCoroutineContext().ensureActive()
+                }
             }
-            if (!sawAnyZipEntry) {
+
+            if (localEntryCount == 0) {
                 throw ImportException(ImportErrorCode.CORRUPTED_ZIP)
             }
+            observer.verifyCentralDirectoryAndEocd(localEntryCount)
         } catch (e: CancellationException) {
             throw e
         } catch (e: ImportException) {
@@ -172,7 +188,7 @@ class SpotifyHistoryParser {
         var invalidCount = 0
         var seenElements = 0
         val reader = JsonReader(InputStreamReader(inputStream, StandardCharsets.UTF_8))
-        reader.isLenient = false
+        reader.strictness = Strictness.STRICT
         try {
             if (reader.peek() != JsonToken.BEGIN_ARRAY) {
                 throw ImportException(ImportErrorCode.MALFORMED_JSON)
@@ -196,7 +212,6 @@ class SpotifyHistoryParser {
                 }
             }
             reader.endArray()
-            // Reject trailing non-whitespace tokens after the root array
             if (reader.peek() != JsonToken.END_DOCUMENT) {
                 throw ImportException(ImportErrorCode.MALFORMED_JSON)
             }

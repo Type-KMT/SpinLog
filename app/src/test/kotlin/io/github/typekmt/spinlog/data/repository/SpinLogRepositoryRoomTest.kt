@@ -49,14 +49,19 @@ class SpinLogRepositoryRoomTest {
         database.close()
     }
 
-    private fun buildJsonRecords(count: Int, startOffsetSec: Long = 0L, truncateAtEnd: Boolean = false): ByteArray {
+    private fun buildJsonRecords(
+        count: Int,
+        startOffsetSec: Long = 0L,
+        truncateAtEnd: Boolean = false,
+        metadataSuffix: String = ""
+    ): ByteArray {
         val baseEpochSec = Instant.parse("2025-01-01T00:00:00Z").epochSecond + startOffsetSec
         val sb = StringBuilder(count * 160)
         sb.append('[')
         for (i in 0 until count) {
             if (i > 0) sb.append(',')
             val ts = Instant.ofEpochSecond(baseEpochSec + i.toLong() * 10L).toString()
-            sb.append("""{"ts":"$ts","platform":"android","ms_played":120000,"ip_addr":"203.0.113.10","master_metadata_track_name":"Song $i","master_metadata_album_artist_name":"Artist ${i % 10}","master_metadata_album_album_name":"Album ${i % 5}","spotify_track_uri":"spotify:track:room$i"}""")
+            sb.append("""{"ts":"$ts","platform":"android","ms_played":120000,"ip_addr":"203.0.113.10","master_metadata_track_name":"Song $i$metadataSuffix","master_metadata_album_artist_name":"Artist ${i % 10}$metadataSuffix","master_metadata_album_album_name":"Album ${i % 5}$metadataSuffix","spotify_track_uri":"spotify:track:room$i"}""")
         }
         if (!truncateAtEnd) {
             sb.append(']')
@@ -77,6 +82,24 @@ class SpinLogRepositoryRoomTest {
             }
         }
         return baos.toByteArray()
+    }
+
+    private fun findSignatureOffset(bytes: ByteArray, sig: ByteArray, occurrence: Int = 1): Int {
+        var found = 0
+        for (i in 0..(bytes.size - sig.size)) {
+            var match = true
+            for (j in sig.indices) {
+                if (bytes[i + j] != sig[j]) {
+                    match = false
+                    break
+                }
+            }
+            if (match) {
+                found++
+                if (found == occurrence) return i
+            }
+        }
+        return -1
     }
 
     @Test
@@ -108,6 +131,120 @@ class SpinLogRepositoryRoomTest {
         val batches = repository.observeImportBatches().first()
         assertEquals(75, stored.size)
         assertEquals(2, batches.size)
+    }
+
+    @Test
+    fun realRoom_deduplicatesMatchingUriWhenMetadataDiffers() = runBlocking {
+        val initialZip = buildZip(
+            mapOf("Spotify Extended Streaming History/Streaming_History_Audio_2025.json" to buildJsonRecords(20))
+        )
+        val firstOutcome = repository.importFromStream(
+            inputStream = ByteArrayInputStream(initialZip),
+            displayName = "metadata_v1.zip",
+            isZip = true
+        )
+        assertEquals(20, firstOutcome.insertedCount)
+        assertEquals(0, firstOutcome.duplicateSkippedCount)
+
+        // Re-import with same URIs/timestamps/ms_played/platform but renamed track/artist/album metadata + 5 new records
+        val renamedZip = buildZip(
+            mapOf(
+                "Spotify Extended Streaming History/Streaming_History_Audio_2025.json" to buildJsonRecords(
+                    count = 25,
+                    metadataSuffix = " (2026 Remaster)"
+                )
+            )
+        )
+        val secondOutcome = repository.importFromStream(
+            inputStream = ByteArrayInputStream(renamedZip),
+            displayName = "metadata_v2.zip",
+            isZip = true
+        )
+        assertEquals(5, secondOutcome.insertedCount)
+        assertEquals(20, secondOutcome.duplicateSkippedCount)
+
+        assertEquals(25, repository.observeAllRecords().first().size)
+        assertEquals(2, repository.observeImportBatches().first().size)
+    }
+
+    @Test
+    fun realRoom_rollsBackAfter1000RecordsWhenZipTruncatedAfterFirstCompleteEntry() = runBlocking {
+        // Pre-seed 10 existing records
+        val seedZip = buildZip(
+            mapOf("Streaming_History_Audio_2024.json" to buildJsonRecords(10, startOffsetSec = -100_000L))
+        )
+        repository.importFromStream(ByteArrayInputStream(seedZip), "seed.zip", isZip = true)
+        assertEquals(10, repository.observeAllRecords().first().size)
+        assertEquals(1, repository.observeImportBatches().first().size)
+
+        // Build valid 2-entry ZIP with 1,200 complete records in entry #1 (> 1,000 batch size) and 50 in entry #2
+        val fullTwoEntryZip = buildZip(
+            linkedMapOf(
+                "Streaming_History_Audio_2025_part1.json" to buildJsonRecords(1_200, startOffsetSec = 0L),
+                "Streaming_History_Audio_2025_part2.json" to buildJsonRecords(50, startOffsetSec = 50_000L)
+            )
+        )
+
+        // Truncate right after entry #1 completes (immediately before entry #2 local file header PK\x03\x04)
+        val secondEntryOffset = findSignatureOffset(fullTwoEntryZip, byteArrayOf(0x50, 0x4B, 0x03, 0x04), occurrence = 2)
+        assertTrue("Expected 2nd local file header offset", secondEntryOffset > 0)
+        val truncatedZip = fullTwoEntryZip.copyOfRange(0, secondEntryOffset)
+
+        var maxProgress = 0
+        try {
+            repository.importFromStream(
+                inputStream = ByteArrayInputStream(truncatedZip),
+                displayName = "truncated_after_entry1.zip",
+                isZip = true,
+                batchSize = 1_000,
+                onProgress = { maxProgress = it }
+            )
+            fail("Expected CORRUPTED_ZIP when ZIP is truncated immediately after complete entry #1")
+        } catch (e: ImportException) {
+            assertEquals(ImportErrorCode.CORRUPTED_ZIP, e.code)
+        }
+
+        // Confirm >= 1,000 records were processed before truncation was detected, and full transaction rolled back
+        assertTrue("Expected >=1000 records processed before truncation detection, got $maxProgress", maxProgress >= 1_000)
+        assertEquals(10, repository.observeAllRecords().first().size)
+        assertEquals(1, repository.observeImportBatches().first().size)
+    }
+
+    @Test
+    fun realRoom_rollsBackWhenCentralDirectoryAndEocdAreMissing() = runBlocking {
+        // Pre-seed 7 existing records
+        val seedZip = buildZip(
+            mapOf("Streaming_History_Audio_2024.json" to buildJsonRecords(7, startOffsetSec = -100_000L))
+        )
+        repository.importFromStream(ByteArrayInputStream(seedZip), "seed.zip", isZip = true)
+
+        val fullZip = buildZip(
+            linkedMapOf(
+                "Streaming_History_Audio_2025_part1.json" to buildJsonRecords(1_100, startOffsetSec = 0L),
+                "Streaming_History_Audio_2025_part2.json" to buildJsonRecords(100, startOffsetSec = 50_000L)
+            )
+        )
+        val centralDirOffset = findSignatureOffset(fullZip, byteArrayOf(0x50, 0x4B, 0x01, 0x02), occurrence = 1)
+        assertTrue("Expected Central Directory offset", centralDirOffset > 0)
+        val missingCentralDirZip = fullZip.copyOfRange(0, centralDirOffset)
+
+        var maxProgress = 0
+        try {
+            repository.importFromStream(
+                inputStream = ByteArrayInputStream(missingCentralDirZip),
+                displayName = "missing_cd.zip",
+                isZip = true,
+                batchSize = 1_000,
+                onProgress = { maxProgress = it }
+            )
+            fail("Expected CORRUPTED_ZIP when Central Directory & EOCD are missing")
+        } catch (e: ImportException) {
+            assertEquals(ImportErrorCode.CORRUPTED_ZIP, e.code)
+        }
+
+        assertTrue("Expected >=1000 records processed before missing CD detection, got $maxProgress", maxProgress >= 1_000)
+        assertEquals(7, repository.observeAllRecords().first().size)
+        assertEquals(1, repository.observeImportBatches().first().size)
     }
 
     @Test

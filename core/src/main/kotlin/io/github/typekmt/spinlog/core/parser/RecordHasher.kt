@@ -10,15 +10,18 @@ import java.security.MessageDigest
  * Design guarantees:
  * - Uses normalized UTC epoch milliseconds (`playedAtEpochMs`) so equivalent ISO-8601 representations
  *   (e.g. `Z`, `.000Z`, `+09:00`) hash identically.
- * - Distinguishes `null` (`N`) from empty string `""` (`S:0:`) and prefixes every string with its
- *   UTF-16 length so delimiter characters (`|`, `:`, `;`, control chars) cannot cause collisions.
- * - Derives media category solely from JSON content (`MUSIC` / `PODCAST` / `AUDIOBOOK` / `UNKNOWN`)
- *   rather than archive filenames so renamed files do not create false duplicates.
+ * - Aligns `mediaType` (`TRACK`, `VIDEO_TRACK`, `PODCAST`, `AUDIOBOOK`, `UNKNOWN`) directly with
+ *   parser classification and analytics filtering so deduplication never merges distinct media types.
+ * - Prioritizes valid Spotify URI as the media identifier (`id:U:...`) so re-imports with updated
+ *   or missing track/artist/album metadata do not create duplicate rows.
+ * - Falls back to length-prefixed, typed metadata (`id:M;cr:...;ti:...;al:...`) ONLY when no valid
+ *   URI exists, strictly distinguishing `null` (`N`) from `""` (`S:0:`) and preventing delimiter
+ *   collisions (`|`, `:`, `;`, control chars).
  * - Never accepts or hashes `ip_addr` or user identifiers.
  */
 object RecordHasher {
 
-    private const val SCHEMA_VERSION = "v2"
+    private const val SCHEMA_VERSION = "v3"
     private const val HEX_CHARS = "0123456789abcdef"
 
     fun computeHash(
@@ -31,22 +34,22 @@ object RecordHasher {
         album: String?,
         platformRaw: String?
     ): String {
-        val contentCategory = when (mediaType) {
-            MediaType.TRACK, MediaType.VIDEO_TRACK -> "MUSIC"
-            MediaType.PODCAST -> "PODCAST"
-            MediaType.AUDIOBOOK -> "AUDIOBOOK"
-            MediaType.UNKNOWN -> "UNKNOWN"
-        }
+        val normalizedUri = primaryUri?.trim()?.takeIf { it.isNotEmpty() }
+        val mediaTypeTag = mediaType.name
 
         val payload = buildString(192) {
             append(SCHEMA_VERSION).append(';')
             append("ts:L:").append(playedAtEpochMs).append(';')
             append("ms:L:").append(msPlayed).append(';')
-            append("mc:S:").append(contentCategory.length).append(':').append(contentCategory).append(';')
-            appendNullableField("uri", primaryUri)
-            appendNullableField("cr", creator)
-            appendNullableField("ti", title)
-            appendNullableField("al", album)
+            append("mt:S:").append(mediaTypeTag.length).append(':').append(mediaTypeTag).append(';')
+            if (normalizedUri != null) {
+                append("id:U:").append(normalizedUri.length).append(':').append(normalizedUri).append(';')
+            } else {
+                append("id:M;")
+                appendNullableField("cr", creator)
+                appendNullableField("ti", title)
+                appendNullableField("al", album)
+            }
             appendNullableField("pl", platformRaw)
         }
 
