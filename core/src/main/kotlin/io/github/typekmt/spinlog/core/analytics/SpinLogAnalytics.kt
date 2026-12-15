@@ -6,6 +6,8 @@ import io.github.typekmt.spinlog.core.model.DashboardReport
 import io.github.typekmt.spinlog.core.model.DeepDiveReport
 import io.github.typekmt.spinlog.core.model.DeepDiveTarget
 import io.github.typekmt.spinlog.core.model.DeviceBreakdownItem
+import io.github.typekmt.spinlog.core.model.SpotifyLinkScope
+import io.github.typekmt.spinlog.core.model.SpotifyLinkTarget
 import io.github.typekmt.spinlog.core.model.SpotifyLinks
 import io.github.typekmt.spinlog.core.model.TimelinePage
 import io.github.typekmt.spinlog.core.model.TimelineQuery
@@ -176,7 +178,7 @@ object SpinLogAnalytics {
             summary = summary,
             firstPlayedEpochMs = summary.earliestEpochMs,
             lastPlayedEpochMs = summary.latestEpochMs,
-            primarySpotifyUri = resolvePrimarySpotifyUri(matched),
+            spotifyLinkTarget = resolveSpotifyLinkTarget(target, matched),
             yearlyTrends = yearlyTrendsFromFiltered(matched, scope.effectiveFilter.zoneId),
             monthlyTrends = monthlyTrendsFromFiltered(matched, scope.effectiveFilter.zoneId),
             topTracks = topTracks,
@@ -290,8 +292,16 @@ object SpinLogAnalytics {
         )
     }
 
-    private fun resolvePrimarySpotifyUri(records: List<NormalizedPlaybackRecord>): String? {
-        data class UriStat(val uri: String, var count: Int, var latestEpochMs: Long)
+    private fun resolveSpotifyLinkTarget(
+        target: DeepDiveTarget,
+        records: List<NormalizedPlaybackRecord>
+    ): SpotifyLinkTarget? {
+        data class UriStat(
+            val uri: String,
+            var count: Int,
+            var latestEpochMs: Long,
+            var latestTitle: String
+        )
         val stats = HashMap<String, UriStat>()
         for (r in records) {
             val raw = AnalyticsKeyCodec.normalizeUri(r.spotifyTrackUri)
@@ -301,22 +311,35 @@ object SpinLogAnalytics {
             val canonical = parsed.spotifyUri
             val existing = stats[canonical]
             if (existing == null) {
-                stats[canonical] = UriStat(canonical, 1, r.playedAtEpochMs)
+                stats[canonical] = UriStat(canonical, 1, r.playedAtEpochMs, r.displayTitle)
             } else {
                 existing.count++
-                if (r.playedAtEpochMs > existing.latestEpochMs) {
+                if (r.playedAtEpochMs >= existing.latestEpochMs) {
                     existing.latestEpochMs = r.playedAtEpochMs
+                    existing.latestTitle = r.displayTitle
                 }
             }
         }
-        return stats.values
+        val winner = stats.values
             .sortedWith(
                 compareByDescending<UriStat> { it.count }
                     .thenByDescending { it.latestEpochMs }
                     .thenBy { it.uri }
             )
-            .firstOrNull()
-            ?.uri
+            .firstOrNull() ?: return null
+
+        return when (target) {
+            is DeepDiveTarget.Track -> SpotifyLinkTarget(
+                uri = winner.uri,
+                scope = SpotifyLinkScope.EXACT_TARGET,
+                representativeTitle = null
+            )
+            is DeepDiveTarget.Artist, is DeepDiveTarget.Album -> SpotifyLinkTarget(
+                uri = winner.uri,
+                scope = SpotifyLinkScope.REPRESENTATIVE_TRACK,
+                representativeTitle = winner.latestTitle
+            )
+        }
     }
 
 

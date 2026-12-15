@@ -6,6 +6,17 @@ import io.github.typekmt.spinlog.core.model.PrivacySettings
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Immutable snapshot of [PrivacySettings] paired with a monotonic [generation] token.
+ * Any change to offline-only or oEmbed opt-in settings advances [generation], allowing
+ * in-flight artwork requests to detect revocation (and prevent stale resurrection after re-enable).
+ */
+data class PrivacyPolicySnapshot(
+    val settings: PrivacySettings,
+    val generation: Long
+)
 
 /**
  * Local SharedPreferences store for SpinLog privacy & network settings.
@@ -16,17 +27,26 @@ class PrivacyPreferences(context: Context) {
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    private val _settings = MutableStateFlow(readCurrent())
+    private val generationCounter = AtomicLong(1L)
+
+    private val _policyState = MutableStateFlow(
+        PrivacyPolicySnapshot(settings = readCurrent(), generation = generationCounter.get())
+    )
+    val policyState: StateFlow<PrivacyPolicySnapshot> = _policyState.asStateFlow()
+
+    private val _settings = MutableStateFlow(_policyState.value.settings)
     val settings: StateFlow<PrivacySettings> = _settings.asStateFlow()
+
+    fun currentPolicySnapshot(): PrivacyPolicySnapshot = _policyState.value
 
     fun setOfflineOnlyMode(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_OFFLINE_ONLY, enabled).apply()
-        _settings.value = readCurrent()
+        publishUpdatedSettings()
     }
 
     fun setOEmbedArtworkOptIn(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_OEMBED_OPT_IN, enabled).apply()
-        _settings.value = readCurrent()
+        publishUpdatedSettings()
     }
 
     fun resetToDefaults() {
@@ -34,7 +54,14 @@ class PrivacyPreferences(context: Context) {
             .putBoolean(KEY_OFFLINE_ONLY, DEFAULT_OFFLINE_ONLY)
             .putBoolean(KEY_OEMBED_OPT_IN, DEFAULT_OEMBED_OPT_IN)
             .apply()
-        _settings.value = readCurrent()
+        publishUpdatedSettings()
+    }
+
+    private fun publishUpdatedSettings() {
+        val next = readCurrent()
+        val nextGen = generationCounter.incrementAndGet()
+        _policyState.value = PrivacyPolicySnapshot(settings = next, generation = nextGen)
+        _settings.value = next
     }
 
     private fun readCurrent(): PrivacySettings {

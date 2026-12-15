@@ -926,7 +926,7 @@ private fun DataTabContent(
                         style = MaterialTheme.typography.titleMedium
                     )
                     Text(
-                        text = "初期状態はオフライン専用（外部通信ゼロ）です。アートワーク表示はオプトインを有効にし、オフライン専用モードをOFFにした場合のみ公開Spotify URLでオンデマンド取得し、端末内にキャッシュします。",
+                        text = "初期状態はオフライン専用（外部通信ゼロ）です。アートワーク表示はオプトインをONにし、オフライン専用モードをOFFにした場合のみオンデマンドで取得し端末内キャッシュ（30日TTL）へ保存します。履歴内のIPアドレス・ユーザーID・再生日時・再生回数・検索語は送信しませんが、通信の性質上、閲覧対象の公開SpotifyカタログIDと端末の通常の接続元IPアドレス・User-Agent等が通信先（Spotify / CDN）へ伝わり、閲覧対象から嗜好を推測される可能性があります。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -942,7 +942,7 @@ private fun DataTabContent(
                                 fontWeight = FontWeight.SemiBold
                             )
                             Text(
-                                text = "ONの間は外部への通信を一切行いません",
+                                text = "ONの間は新規の外部通信とSpotify外部アプリ／Webへの遷移を停止します（許可済みキャッシュ表示はオフラインのまま利用可能）",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -965,9 +965,9 @@ private fun DataTabContent(
                             )
                             Text(
                                 text = if (state.privacySettings.offlineOnlyMode) {
-                                    "オフライン専用モードがONのため新規取得は停止中です"
+                                    "オフライン専用モードONのため新規取得は停止中です（既存の許可済みキャッシュのみ表示）"
                                 } else {
-                                    "詳細画面表示時に公開Spotify URIのみ送信してサムネイルをキャッシュします"
+                                    "詳細画面表示時に公開SpotifyカタログIDのみ送信します（接続元IP等は通常のHTTPS通信として通信先に伝わります）"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -995,6 +995,13 @@ private fun DataTabContent(
                         ) {
                             Text("キャッシュを削除")
                         }
+                    }
+                    state.artworkCacheErrorMessage?.let { cacheErr ->
+                        Text(
+                            text = cacheErr,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
                     }
                 }
             }

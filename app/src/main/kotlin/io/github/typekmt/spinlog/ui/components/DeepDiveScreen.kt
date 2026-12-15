@@ -1,6 +1,5 @@
 package io.github.typekmt.spinlog.ui.components
 
-import android.graphics.BitmapFactory
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -23,7 +22,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Album
-import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material3.Button
@@ -56,6 +54,7 @@ import io.github.typekmt.spinlog.core.model.DeepDiveReport
 import io.github.typekmt.spinlog.core.model.DeepDiveTarget
 import io.github.typekmt.spinlog.core.model.PrivacySettings
 import io.github.typekmt.spinlog.core.model.RankingSortMetric
+import io.github.typekmt.spinlog.core.model.SpotifyLinkScope
 import io.github.typekmt.spinlog.core.model.SpotifyLinks
 import io.github.typekmt.spinlog.ui.ArtworkUiState
 import java.time.Instant
@@ -112,7 +111,13 @@ fun DeepDiveContent(
                 hasSpotifyLink = deepLink != null,
                 privacySettings = privacySettings,
                 artworkState = artworkState,
-                onOpenSpotify = { openInSpotify(context, report.primarySpotifyUri) },
+                onOpenSpotify = {
+                    openInSpotify(
+                        context = context,
+                        rawUri = report.primarySpotifyUri,
+                        offlineOnlyMode = privacySettings.offlineOnlyMode
+                    )
+                },
                 onRetryArtwork = { onRequestArtwork(report.primarySpotifyUri) }
             )
         }
@@ -171,12 +176,12 @@ fun DeepDiveContent(
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         MiniStatTile(
-                            label = "初再生",
+                            label = "期間内の初再生",
                             value = firstText,
                             modifier = Modifier.weight(1f)
                         )
                         MiniStatTile(
-                            label = "最新再生",
+                            label = "期間内の最新再生",
                             value = lastText,
                             modifier = Modifier.weight(1f)
                         )
@@ -388,6 +393,9 @@ private fun DeepDiveHeroCard(
         is DeepDiveTarget.Track -> "楽曲・エピソード詳細" to Icons.Rounded.MusicNote
         is DeepDiveTarget.Album -> "アルバム詳細" to Icons.Rounded.Album
     }
+    val linkTarget = report.spotifyLinkTarget
+    val isRepresentativeTrack = linkTarget?.scope == SpotifyLinkScope.REPRESENTATIVE_TRACK
+    val repTitle = linkTarget?.representativeTitle
 
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -452,15 +460,33 @@ private fun DeepDiveHeroCard(
                 )
             }
 
+            // Explicit subject disclosure when using a representative track URI for Artist/Album
+            if (isRepresentativeTrack && !repTitle.isNullOrBlank()) {
+                Text(
+                    text = "※ 履歴データにはアーティスト／アルバム専用URIが含まれないため、画像・外部リンクは最多再生の代表曲「$repTitle」を対象とします。",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.78f)
+                )
+            }
+
             // Privacy/cache status line
+            val subjectPrefix = if (isRepresentativeTrack && !repTitle.isNullOrBlank()) {
+                "代表曲「$repTitle」のアートワーク"
+            } else {
+                "アートワーク"
+            }
             val artworkCaption = when (artworkState) {
                 is ArtworkUiState.Ready ->
-                    if (artworkState.fromCache) "アートワーク: ローカルキャッシュから表示" else "アートワーク: Spotify oEmbedから取得・キャッシュ保存済"
-                ArtworkUiState.Loading -> "アートワークを取得中..."
-                ArtworkUiState.Failed -> "アートワークの取得に失敗しました（ネットワークまたは応答エラー）"
+                    if (artworkState.fromCache) {
+                        "$subjectPrefix: ローカルキャッシュから表示"
+                    } else {
+                        "$subjectPrefix: Spotify oEmbedから取得・キャッシュ保存済"
+                    }
+                ArtworkUiState.Loading -> "$subjectPrefix を取得中..."
+                ArtworkUiState.Failed -> "$subjectPrefix の取得または検証に失敗しました（プレースホルダー表示）"
                 ArtworkUiState.BlockedByPrivacy ->
                     if (privacySettings.offlineOnlyMode) {
-                        "オフライン専用モードONのため外部通信は行いません（データタブで変更可能）"
+                        "オフライン専用モードONのため新規の外部通信は行いません（データタブで変更可能）"
                     } else {
                         "アートワーク取得はオプトインOFFです（データタブで有効化できます）"
                     }
@@ -480,14 +506,22 @@ private fun DeepDiveHeroCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 if (hasSpotifyLink) {
-                    Button(onClick = onOpenSpotify) {
+                    val buttonLabel = if (isRepresentativeTrack) {
+                        "代表曲をSpotifyで開く"
+                    } else {
+                        "Spotifyで開く"
+                    }
+                    Button(
+                        enabled = !privacySettings.offlineOnlyMode,
+                        onClick = onOpenSpotify
+                    ) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
                             contentDescription = null,
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Spotifyで開く")
+                        Text(buttonLabel)
                     }
                 }
                 if (artworkState is ArtworkUiState.Failed && privacySettings.canFetchExternalArtwork) {
@@ -495,6 +529,19 @@ private fun DeepDiveHeroCard(
                         Text("アートワーク再試行")
                     }
                 }
+            }
+
+            if (hasSpotifyLink) {
+                val linkHint = if (privacySettings.offlineOnlyMode) {
+                    "オフライン専用モードON中は外部アプリ・Webへの遷移を停止しています。"
+                } else {
+                    "明示操作時のみSpotifyアプリ（未導入時は公式Webページ）を起動します。"
+                }
+                Text(
+                    text = linkHint,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.72f)
+                )
             }
         }
     }
@@ -505,9 +552,10 @@ private fun ArtworkThumbnailBox(
     artworkState: ArtworkUiState,
     placeholderIcon: androidx.compose.ui.graphics.vector.ImageVector
 ) {
-    val bitmap = remember(artworkState) {
-        if (artworkState is ArtworkUiState.Ready) {
-            BitmapFactory.decodeByteArray(artworkState.bytes, 0, artworkState.bytes.size)?.asImageBitmap()
+    // Bitmap is already validated and downsampled off the main thread by SafeArtworkImageDecoder
+    val imageBitmap = remember(artworkState) {
+        if (artworkState is ArtworkUiState.Ready && !artworkState.bitmap.isRecycled) {
+            artworkState.bitmap.asImageBitmap()
         } else {
             null
         }
@@ -521,9 +569,9 @@ private fun ArtworkThumbnailBox(
         contentAlignment = Alignment.Center
     ) {
         when {
-            bitmap != null -> {
+            imageBitmap != null -> {
                 Image(
-                    bitmap = bitmap,
+                    bitmap = imageBitmap,
                     contentDescription = "アートワーク",
                     modifier = Modifier.fillMaxSize(),
                     contentScale = ContentScale.Crop

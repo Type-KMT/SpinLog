@@ -1,11 +1,13 @@
 package io.github.typekmt.spinlog.ui
 
 import android.app.Application
+import android.graphics.Bitmap
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import io.github.typekmt.spinlog.core.model.DeepDiveTarget
 import io.github.typekmt.spinlog.core.model.DeviceFamily
 import io.github.typekmt.spinlog.core.model.PeriodSelection
+import io.github.typekmt.spinlog.core.model.SpotifyLinkScope
 import io.github.typekmt.spinlog.data.artwork.OEmbedArtworkRepository
 import io.github.typekmt.spinlog.data.artwork.OEmbedNetworkClient
 import io.github.typekmt.spinlog.data.preferences.PrivacyPreferences
@@ -25,6 +27,8 @@ import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -238,7 +242,7 @@ class MainViewModelRoomTest {
             }
             override suspend fun fetchImageBytes(imageUrl: String): ByteArray {
                 networkCalls++
-                return byteArrayOf(1, 2, 3, 4)
+                return createSyntheticPngBytes()
             }
         }
         val cacheDir = File(application.cacheDir, "vm_test_artwork_${System.nanoTime()}").apply { mkdirs() }
@@ -304,6 +308,76 @@ class MainViewModelRoomTest {
                 }
             }
             assertEquals(0, cleared.artworkCacheCount)
+        } finally {
+            prefs.resetToDefaults()
+            cacheDir.deleteRecursively()
+        }
+    }
+
+    private fun createSyntheticPngBytes(): ByteArray {
+        val bmp = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888)
+        val out = ByteArrayOutputStream()
+        bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+        bmp.recycle()
+        return out.toByteArray()
+    }
+
+    @Test
+    fun viewModel_clearAllData_distinguishesDbSuccessFromPartialCacheDeleteFailure() = runBlocking(Dispatchers.Default) {
+        val json = """
+            [
+              {
+                "ts": "2025-04-01T10:00:00Z",
+                "platform": "android",
+                "ms_played": 200000,
+                "master_metadata_track_name": "Clear Test Song",
+                "master_metadata_album_artist_name": "Clear Test Artist",
+                "master_metadata_album_album_name": "Clear Test Album",
+                "spotify_track_uri": "spotify:track:6uLU6hMCjMI75M1A2tKUQE",
+                "skipped": false
+              }
+            ]
+        """.trimIndent()
+        val zipBytes = buildZip(
+            mapOf("Spotify Extended Streaming History/Streaming_History_Audio_2025_0.json" to json.toByteArray(StandardCharsets.UTF_8))
+        )
+        repository.importFromStream(ByteArrayInputStream(zipBytes), "clear_distinction.zip", isZip = true)
+
+        val fakeClient = object : OEmbedNetworkClient {
+            override suspend fun fetchOEmbedJson(oEmbedUrl: String): String =
+                """{"title":"Clear Test Song","thumbnail_url":"https://i.scdn.co/image/cleartest"}"""
+            override suspend fun fetchImageBytes(imageUrl: String): ByteArray = createSyntheticPngBytes()
+        }
+        val cacheDir = File(application.cacheDir, "vm_fail_delete_${System.nanoTime()}").apply { mkdirs() }
+        val prefs = PrivacyPreferences(application).apply { resetToDefaults() }
+        val artworkRepo = OEmbedArtworkRepository(
+            baseCacheDir = cacheDir,
+            networkClient = fakeClient,
+            fileDeleter = { false }
+        )
+        val vm = MainViewModel(application, repository, prefs, artworkRepo)
+
+        try {
+            val loaded = withTimeout(5_000L) { vm.uiState.first { it.hasAnyRecords && it.topArtists.isNotEmpty() } }
+            val artist = loaded.topArtists.first()
+            vm.openDeepDive(DeepDiveTarget.Artist(artist.key, artist.title))
+            val dive = withTimeout(5_000L) { vm.uiState.first { it.deepDiveReport != null } }
+            assertEquals(SpotifyLinkScope.REPRESENTATIVE_TRACK, dive.deepDiveReport?.spotifyLinkTarget?.scope)
+            assertEquals("Clear Test Song", dive.deepDiveReport?.spotifyLinkTarget?.representativeTitle)
+
+            vm.setOfflineOnlyMode(false)
+            vm.setOEmbedArtworkOptIn(true)
+            vm.requestArtworkForUri(dive.deepDiveReport?.primarySpotifyUri)
+            withTimeout(5_000L) { vm.uiState.first { it.artworkCacheCount == 1 } }
+
+            // clearAllData must clear Room DB cleanly while reporting partial cache delete failure distinctly
+            vm.clearAllData()
+            val afterClear = withTimeout(5_000L) {
+                vm.uiState.first { !it.hasAnyRecords && !it.hasImportBatches && it.artworkCacheErrorMessage != null }
+            }
+            assertNull(afterClear.errorMessage)
+            assertNotNull(afterClear.artworkCacheErrorMessage)
+            assertEquals(1, afterClear.artworkCacheCount)
         } finally {
             prefs.resetToDefaults()
             cacheDir.deleteRecursively()

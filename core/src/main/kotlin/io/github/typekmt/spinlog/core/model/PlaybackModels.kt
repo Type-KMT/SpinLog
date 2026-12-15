@@ -271,6 +271,17 @@ sealed interface DeepDiveTarget {
     ) : DeepDiveTarget
 }
 
+enum class SpotifyLinkScope {
+    EXACT_TARGET,
+    REPRESENTATIVE_TRACK
+}
+
+data class SpotifyLinkTarget(
+    val uri: String,
+    val scope: SpotifyLinkScope,
+    val representativeTitle: String? = null
+)
+
 data class DeepDiveReport(
     val target: DeepDiveTarget,
     val periodSelection: PeriodSelection,
@@ -278,7 +289,7 @@ data class DeepDiveReport(
     val summary: SummaryStats,
     val firstPlayedEpochMs: Long?,
     val lastPlayedEpochMs: Long?,
-    val primarySpotifyUri: String?,
+    val spotifyLinkTarget: SpotifyLinkTarget?,
     val yearlyTrends: List<YearlyBucket>,
     val monthlyTrends: List<MonthlyBucket>,
     val topTracks: List<RankedItem>,
@@ -286,7 +297,10 @@ data class DeepDiveReport(
     val deviceShares: List<DeviceShareRow>,
     val recentPlays: List<NormalizedPlaybackRecord>,
     val totalMatchingPlays: Int
-)
+) {
+    val primarySpotifyUri: String?
+        get() = spotifyLinkTarget?.uri
+}
 
 data class TimelineQuery(
     val searchText: String = "",

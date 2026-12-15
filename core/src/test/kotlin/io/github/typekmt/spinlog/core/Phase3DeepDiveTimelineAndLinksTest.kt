@@ -8,6 +8,7 @@ import io.github.typekmt.spinlog.core.model.MediaType
 import io.github.typekmt.spinlog.core.model.NormalizedPlaybackRecord
 import io.github.typekmt.spinlog.core.model.PeriodSelection
 import io.github.typekmt.spinlog.core.model.SpotifyEntityType
+import io.github.typekmt.spinlog.core.model.SpotifyLinkScope
 import io.github.typekmt.spinlog.core.model.SpotifyLinks
 import io.github.typekmt.spinlog.core.model.SpotifyOEmbedParser
 import io.github.typekmt.spinlog.core.model.TimelineQuery
@@ -154,6 +155,8 @@ class Phase3DeepDiveTimelineAndLinksTest {
         assertEquals(3, artistDive.summary.totalPlays)
         assertEquals(510_000L, artistDive.summary.totalMsPlayed)
         assertEquals("spotify:track:1111111111111111111111", artistDive.primarySpotifyUri)
+        assertEquals(SpotifyLinkScope.REPRESENTATIVE_TRACK, artistDive.spotifyLinkTarget?.scope)
+        assertEquals("Neon Highway", artistDive.spotifyLinkTarget?.representativeTitle)
         assertEquals(2, artistDive.topTracks.size)
         assertEquals(2, artistDive.topAlbums.size)
         assertEquals(2, artistDive.deviceShares.size)
@@ -181,6 +184,8 @@ class Phase3DeepDiveTimelineAndLinksTest {
         assertEquals(2, trackDive.summary.totalPlays)
         assertTrue(trackDive.topTracks.isEmpty())
         assertTrue(trackDive.topAlbums.isEmpty())
+        assertEquals(SpotifyLinkScope.EXACT_TARGET, trackDive.spotifyLinkTarget?.scope)
+        assertNull(trackDive.spotifyLinkTarget?.representativeTitle)
 
         // Album Deep Dive
         val albumItem = artistDive.topAlbums.first { it.title == "Midnight Drive" }
@@ -193,6 +198,8 @@ class Phase3DeepDiveTimelineAndLinksTest {
         assertEquals(2, albumDive.summary.totalPlays)
         assertEquals(1, albumDive.topTracks.size)
         assertTrue(albumDive.topAlbums.isEmpty())
+        assertEquals(SpotifyLinkScope.REPRESENTATIVE_TRACK, albumDive.spotifyLinkTarget?.scope)
+        assertEquals("Neon Highway", albumDive.spotifyLinkTarget?.representativeTitle)
     }
 
     @Test

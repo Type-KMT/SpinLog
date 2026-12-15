@@ -245,9 +245,15 @@ fun TimelineTabContent(
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
-                        if (hasValidUri) {
+                        if (hasValidUri && !state.privacySettings.offlineOnlyMode) {
                             IconButton(
-                                onClick = { openInSpotify(context, recordUri) },
+                                onClick = {
+                                    openInSpotify(
+                                        context = context,
+                                        rawUri = recordUri,
+                                        offlineOnlyMode = state.privacySettings.offlineOnlyMode
+                                    )
+                                },
                                 modifier = Modifier.size(36.dp)
                             ) {
                                 Icon(
