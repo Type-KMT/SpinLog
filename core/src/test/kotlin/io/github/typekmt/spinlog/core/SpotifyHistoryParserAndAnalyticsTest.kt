@@ -58,6 +58,29 @@ class SpotifyHistoryParserAndAnalyticsTest {
         return -1
     }
 
+    private fun buildForgedZip64Tail(includeLocator: Boolean): ByteArray {
+        val baos = ByteArrayOutputStream()
+        if (includeLocator) {
+            // 20-byte ZIP64 EOCD Locator signature (PK\x06\x07) with zeroed body (no ZIP64 EOCD record)
+            baos.write(byteArrayOf(0x50, 0x4B, 0x06, 0x07))
+            baos.write(ByteArray(16))
+        }
+        // 22-byte EOCD (PK\x05\x06) with ZIP64 sentinel markers (0xFFFF / 0xFFFFFFFF) and 0 comment length
+        baos.write(
+            byteArrayOf(
+                0x50, 0x4B, 0x05, 0x06,
+                0xFF.toByte(), 0xFF.toByte(), // disk number sentinel
+                0xFF.toByte(), 0xFF.toByte(), // CD start disk sentinel
+                0xFF.toByte(), 0xFF.toByte(), // entries on disk sentinel
+                0xFF.toByte(), 0xFF.toByte(), // total entries sentinel
+                0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), // CD size sentinel
+                0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), // CD offset sentinel
+                0x00, 0x00 // comment length = 0
+            )
+        )
+        return baos.toByteArray()
+    }
+
     @Test
     fun parseZip_readsAudioAndVideo_ignoresPdf_andDiscardsPersonalIdentifiers() = runTest {
         val audioJson = """
@@ -292,6 +315,41 @@ class SpotifyHistoryParserAndAnalyticsTest {
             fail("Expected CORRUPTED_ZIP when trailing garbage follows EOCD")
         } catch (e: ImportException) {
             assertEquals(ImportErrorCode.CORRUPTED_ZIP, e.code)
+        }
+    }
+
+    @Test
+    fun parser_rejectsForgedZip64MarkerAndLocatorOnlyArchive() = runTest {
+        val part1 = """[{"ts":"2026-01-01T00:00:00Z","platform":"android","ms_played":180000,"master_metadata_track_name":"Track 1","spotify_track_uri":"spotify:track:z64a"}]"""
+        val part2 = """[{"ts":"2026-01-01T00:05:00Z","platform":"android","ms_played":180000,"master_metadata_track_name":"Track 2","spotify_track_uri":"spotify:track:z64b"}]"""
+
+        val completeZip = buildSyntheticZip(
+            linkedMapOf(
+                "Spotify Extended Streaming History/Streaming_History_Audio_2025_part1.json" to part1.toByteArray(StandardCharsets.UTF_8),
+                "Spotify Extended Streaming History/Streaming_History_Audio_2025_part2.json" to part2.toByteArray(StandardCharsets.UTF_8)
+            )
+        )
+        val secondLocalHeaderOffset = findSignatureOffset(completeZip, byteArrayOf(0x50, 0x4B, 0x03, 0x04), occurrence = 2)
+        assertTrue("Expected 2nd local file header", secondLocalHeaderOffset > 0)
+
+        // Entry #1 intact, entry #2 omitted, no ZIP64 EOCD body, only locator signature + ZIP64 EOCD sentinels
+        val forgedZip64WithLocator = completeZip.copyOfRange(0, secondLocalHeaderOffset) +
+            buildForgedZip64Tail(includeLocator = true)
+        try {
+            parser.parseZipStream(ByteArrayInputStream(forgedZip64WithLocator)) {}
+            fail("Expected UNSUPPORTED_ZIP64 for archive with ZIP64 markers and locator signature")
+        } catch (e: ImportException) {
+            assertEquals(ImportErrorCode.UNSUPPORTED_ZIP64, e.code)
+        }
+
+        // Same archive with ZIP64 EOCD sentinels and no locator must also fail closed
+        val forgedZip64WithoutLocator = completeZip.copyOfRange(0, secondLocalHeaderOffset) +
+            buildForgedZip64Tail(includeLocator = false)
+        try {
+            parser.parseZipStream(ByteArrayInputStream(forgedZip64WithoutLocator)) {}
+            fail("Expected UNSUPPORTED_ZIP64 for archive with ZIP64 sentinel markers")
+        } catch (e: ImportException) {
+            assertEquals(ImportErrorCode.UNSUPPORTED_ZIP64, e.code)
         }
     }
 

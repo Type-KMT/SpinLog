@@ -158,6 +158,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             "選択されたファイルを開けませんでした。"
         ImportErrorCode.CORRUPTED_ZIP ->
             "ZIPファイルが破損しているか、正しいZIP形式ではありません。既存データは保持されています。"
+        ImportErrorCode.UNSUPPORTED_ZIP64 ->
+            "ZIP64形式のアーカイブは現在未対応です。標準ZIPまたは展開後のJSONファイルを選択してください。既存データは保持されています。"
         ImportErrorCode.NO_HISTORY_FILES ->
             "ZIP内にSpotifyの再生履歴JSON（Streaming_History_*.json）が見つかりませんでした。"
         ImportErrorCode.MALFORMED_JSON ->

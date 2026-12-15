@@ -3,6 +3,7 @@ package io.github.typekmt.spinlog.core.parser
 enum class ImportErrorCode {
     CANNOT_OPEN_FILE,
     CORRUPTED_ZIP,
+    UNSUPPORTED_ZIP64,
     NO_HISTORY_FILES,
     MALFORMED_JSON,
     IO_ERROR

@@ -4,17 +4,18 @@ import java.io.FilterInputStream
 import java.io.InputStream
 
 /**
- * Pure-JDK, O(1)-memory streaming observer that retains the final 65,557 bytes of a ZIP stream
- * (maximum size of an End of Central Directory record + 65,535-byte comment) without writing
+ * Pure-JDK, O(1)-memory streaming observer that retains the final 65,557 bytes of a standard ZIP
+ * stream (maximum size of an End of Central Directory record + 65,535-byte comment) without writing
  * any temporary files to disk.
  *
  * After `ZipInputStream` finishes reading entries and the remaining stream is drained to true EOF,
- * [verifyCentralDirectoryAndEocd] validates that:
+ * [verifyCentralDirectoryAndEocd] performs structural checks for standard (non-ZIP64) archives:
  * 1. A well-formed End of Central Directory (EOCD, `PK\x05\x06`) record terminates at exact EOF.
- * 2. The Central Directory bounds (`cdOffset + cdSize == eocdOffset`) and header signature
- *    (`PK\x01\x02` when inside the tail window) are intact.
- * 3. The Central Directory total entry count matches the exact number of local entries read by
- *    `ZipInputStream`, catching archives truncated right after a complete entry.
+ * 2. ZIP64 sentinel markers (`0xFFFF` / `0xFFFFFFFF`) are rejected fail-closed with
+ *    [ImportErrorCode.UNSUPPORTED_ZIP64] (ZIP64 is not supported in Phase 1).
+ * 3. Single-disk standard ZIP Central Directory bounds (`cdOffset + cdSize == eocdOffset`),
+ *    header signature (`PK\x01\x02` when inside the tail window), and total entry count match
+ *    the exact number of local entries read by `ZipInputStream`.
  */
 internal class ZipIntegrityObserverInputStream(
     delegate: InputStream
@@ -116,17 +117,8 @@ internal class ZipIntegrityObserverInputStream(
             cdOffset == 0xFFFFFFFFL
 
         if (isZip64) {
-            // Require ZIP64 End of Central Directory Locator (PK\x06\x07) immediately before EOCD
-            val locatorPos = eocdTailPos - ZIP64_LOCATOR_SIZE
-            if (locatorPos < 0 ||
-                tail[locatorPos] != 0x50.toByte() ||
-                tail[locatorPos + 1] != 0x4B.toByte() ||
-                tail[locatorPos + 2] != 0x06.toByte() ||
-                tail[locatorPos + 3] != 0x07.toByte()
-            ) {
-                throw ImportException(ImportErrorCode.CORRUPTED_ZIP)
-            }
-            return
+            // Phase 1 does not support ZIP64 archives; fail closed so integrity checks cannot be bypassed.
+            throw ImportException(ImportErrorCode.UNSUPPORTED_ZIP64)
         }
 
         // Standard ZIP structural checks
@@ -173,6 +165,5 @@ internal class ZipIntegrityObserverInputStream(
         private const val MIN_EOCD_SIZE = 22
         private const val MAX_ZIP_COMMENT = 65_535
         private const val MAX_EOCD_WINDOW = MIN_EOCD_SIZE + MAX_ZIP_COMMENT
-        private const val ZIP64_LOCATOR_SIZE = 20
     }
 }

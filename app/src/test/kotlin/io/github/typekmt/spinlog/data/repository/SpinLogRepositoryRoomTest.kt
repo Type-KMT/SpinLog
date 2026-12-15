@@ -102,6 +102,27 @@ class SpinLogRepositoryRoomTest {
         return -1
     }
 
+    private fun buildForgedZip64LocatorAndEocd(): ByteArray {
+        val baos = ByteArrayOutputStream()
+        // 20-byte ZIP64 EOCD Locator signature (PK\x06\x07) + zeroed body (no ZIP64 EOCD record)
+        baos.write(byteArrayOf(0x50, 0x4B, 0x06, 0x07))
+        baos.write(ByteArray(16))
+        // 22-byte EOCD (PK\x05\x06) with ZIP64 sentinel markers
+        baos.write(
+            byteArrayOf(
+                0x50, 0x4B, 0x05, 0x06,
+                0xFF.toByte(), 0xFF.toByte(),
+                0xFF.toByte(), 0xFF.toByte(),
+                0xFF.toByte(), 0xFF.toByte(),
+                0xFF.toByte(), 0xFF.toByte(),
+                0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(),
+                0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(),
+                0x00, 0x00
+            )
+        )
+        return baos.toByteArray()
+    }
+
     @Test
     fun realRoom_deduplicatesReimport_andMergesIncrementalRecords() = runBlocking {
         val initialZip = buildZip(
@@ -207,6 +228,48 @@ class SpinLogRepositoryRoomTest {
         // Confirm >= 1,000 records were processed before truncation was detected, and full transaction rolled back
         assertTrue("Expected >=1000 records processed before truncation detection, got $maxProgress", maxProgress >= 1_000)
         assertEquals(10, repository.observeAllRecords().first().size)
+        assertEquals(1, repository.observeImportBatches().first().size)
+    }
+
+    @Test
+    fun realRoom_rollsBackAfter1000RecordsWhenZip64Detected_preservingExistingData() = runBlocking {
+        // Pre-seed 8 existing records
+        val seedZip = buildZip(
+            mapOf("Streaming_History_Audio_2024.json" to buildJsonRecords(8, startOffsetSec = -100_000L))
+        )
+        repository.importFromStream(ByteArrayInputStream(seedZip), "seed.zip", isZip = true)
+        assertEquals(8, repository.observeAllRecords().first().size)
+        assertEquals(1, repository.observeImportBatches().first().size)
+
+        // Build 2-entry ZIP with 1,200 complete records in entry #1 (> 1,000 batch size), slice before entry #2,
+        // and append forged ZIP64 locator + EOCD sentinels
+        val fullTwoEntryZip = buildZip(
+            linkedMapOf(
+                "Streaming_History_Audio_2025_part1.json" to buildJsonRecords(1_200, startOffsetSec = 0L),
+                "Streaming_History_Audio_2025_part2.json" to buildJsonRecords(50, startOffsetSec = 50_000L)
+            )
+        )
+        val secondEntryOffset = findSignatureOffset(fullTwoEntryZip, byteArrayOf(0x50, 0x4B, 0x03, 0x04), occurrence = 2)
+        assertTrue("Expected 2nd local file header offset", secondEntryOffset > 0)
+        val forgedZip64Archive = fullTwoEntryZip.copyOfRange(0, secondEntryOffset) + buildForgedZip64LocatorAndEocd()
+
+        var maxProgress = 0
+        try {
+            repository.importFromStream(
+                inputStream = ByteArrayInputStream(forgedZip64Archive),
+                displayName = "forged_zip64_large.zip",
+                isZip = true,
+                batchSize = 1_000,
+                onProgress = { maxProgress = it }
+            )
+            fail("Expected UNSUPPORTED_ZIP64 when archive carries ZIP64 sentinel markers")
+        } catch (e: ImportException) {
+            assertEquals(ImportErrorCode.UNSUPPORTED_ZIP64, e.code)
+        }
+
+        // Confirm >= 1,000 records were processed before ZIP64 rejection, and full transaction rolled back
+        assertTrue("Expected >=1000 records processed before ZIP64 rejection, got $maxProgress", maxProgress >= 1_000)
+        assertEquals(8, repository.observeAllRecords().first().size)
         assertEquals(1, repository.observeImportBatches().first().size)
     }
 
