@@ -85,6 +85,25 @@ data class AnalyticsFilter(
     }
 }
 
+sealed interface PeriodSelection {
+    data object AllTime : PeriodSelection
+    data object Last30Days : PeriodSelection
+    data object Last90Days : PeriodSelection
+    data object Last365Days : PeriodSelection
+    data class SpecificYear(val year: Int) : PeriodSelection
+}
+
+enum class RankingCategory {
+    TRACKS,
+    ARTISTS,
+    ALBUMS
+}
+
+enum class RankingSortMetric {
+    BY_TIME,
+    BY_PLAYS
+}
+
 data class SummaryStats(
     val totalPlays: Int,
     val totalMsPlayed: Long,
@@ -110,11 +129,48 @@ data class RankedItem(
     val spotifyUri: String?,
     val playCount: Int,
     val totalMsPlayed: Long
-)
+) {
+    val totalHours: Double
+        get() = totalMsPlayed / 3_600_000.0
+}
+
+data class YearlyBucket(
+    val year: Int,
+    val playCount: Int,
+    val totalMsPlayed: Long
+) {
+    val totalHours: Double
+        get() = totalMsPlayed / 3_600_000.0
+}
 
 data class MonthlyBucket(
     val year: Int,
     val month: Int,
     val playCount: Int,
     val totalMsPlayed: Long
+) {
+    val totalHours: Double
+        get() = totalMsPlayed / 3_600_000.0
+}
+
+data class DeviceBreakdownItem(
+    val deviceFamily: DeviceFamily,
+    val playCount: Int,
+    val totalMsPlayed: Long
+) {
+    val totalHours: Double
+        get() = totalMsPlayed / 3_600_000.0
+}
+
+data class DashboardReport(
+    val periodSelection: PeriodSelection,
+    val effectiveFilter: AnalyticsFilter,
+    val availableYears: List<Int>,
+    val summary: SummaryStats,
+    val yearlyTrends: List<YearlyBucket>,
+    val monthlyTrends: List<MonthlyBucket>,
+    val topTracks: List<RankedItem>,
+    val topArtists: List<RankedItem>,
+    val topAlbums: List<RankedItem>,
+    val deviceBreakdown: List<DeviceBreakdownItem>
 )

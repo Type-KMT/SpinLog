@@ -6,8 +6,15 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.typekmt.spinlog.core.analytics.SpinLogAnalytics
 import io.github.typekmt.spinlog.core.model.AnalyticsFilter
+import io.github.typekmt.spinlog.core.model.DashboardReport
+import io.github.typekmt.spinlog.core.model.DeviceBreakdownItem
+import io.github.typekmt.spinlog.core.model.MonthlyBucket
+import io.github.typekmt.spinlog.core.model.PeriodSelection
 import io.github.typekmt.spinlog.core.model.RankedItem
+import io.github.typekmt.spinlog.core.model.RankingCategory
+import io.github.typekmt.spinlog.core.model.RankingSortMetric
 import io.github.typekmt.spinlog.core.model.SummaryStats
+import io.github.typekmt.spinlog.core.model.YearlyBucket
 import io.github.typekmt.spinlog.core.parser.ImportErrorCode
 import io.github.typekmt.spinlog.core.parser.ImportException
 import io.github.typekmt.spinlog.data.local.ImportBatchEntity
@@ -25,21 +32,45 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 data class MainUiState(
+    val hasAnyRecords: Boolean = false,
     val isImporting: Boolean = false,
     val isClearing: Boolean = false,
     val importingProcessedCount: Int = 0,
     val lastOutcome: ImportOutcome? = null,
     val errorMessage: String? = null,
     val filter: AnalyticsFilter = AnalyticsFilter(),
+    val periodSelection: PeriodSelection = PeriodSelection.AllTime,
+    val availableYears: List<Int> = emptyList(),
+    val rankingCategory: RankingCategory = RankingCategory.ARTISTS,
+    val rankingSortMetric: RankingSortMetric = RankingSortMetric.BY_TIME,
     val summary: SummaryStats? = null,
+    val yearlyTrends: List<YearlyBucket> = emptyList(),
+    val monthlyTrends: List<MonthlyBucket> = emptyList(),
+    val topTracks: List<RankedItem> = emptyList(),
     val topArtists: List<RankedItem> = emptyList(),
+    val topAlbums: List<RankedItem> = emptyList(),
+    val deviceBreakdown: List<DeviceBreakdownItem> = emptyList(),
     val importBatches: List<ImportBatchEntity> = emptyList()
-)
+) {
+    val activeRankings: List<RankedItem>
+        get() = when (rankingCategory) {
+            RankingCategory.TRACKS -> topTracks
+            RankingCategory.ARTISTS -> topArtists
+            RankingCategory.ALBUMS -> topAlbums
+        }
+}
 
-class MainViewModel(application: Application) : AndroidViewModel(application) {
-    private val repository = SpinLogRepository(SpinLogDatabase.getInstance(application))
+class MainViewModel internal constructor(
+    application: Application,
+    private val repository: SpinLogRepository
+) : AndroidViewModel(application) {
 
-    private val filterFlow = MutableStateFlow(AnalyticsFilter())
+    constructor(application: Application) : this(
+        application = application,
+        repository = SpinLogRepository(SpinLogDatabase.getInstance(application))
+    )
+
+    private val queryConfigFlow = MutableStateFlow(AnalyticsQueryConfig())
     private val importStatusFlow = MutableStateFlow(ImportStatus())
 
     /**
@@ -47,15 +78,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      */
     private val analyticsFlow = combine(
         repository.observeAllRecords(),
-        filterFlow
-    ) { records, filter ->
+        queryConfigFlow
+    ) { records, config ->
         if (records.isEmpty()) {
-            AnalyticsSnapshot(filter = filter, summary = null, topArtists = emptyList())
-        } else {
             AnalyticsSnapshot(
-                filter = filter,
-                summary = SpinLogAnalytics.computeSummary(records, filter),
-                topArtists = SpinLogAnalytics.topArtists(records, filter, limit = 5)
+                hasAnyRecords = false,
+                config = config,
+                report = null
+            )
+        } else {
+            val report = SpinLogAnalytics.computeDashboard(
+                records = records,
+                baseFilter = config.filter,
+                periodSelection = config.periodSelection,
+                sortByTime = config.rankingSortMetric == RankingSortMetric.BY_TIME,
+                rankingLimit = RANKING_LIMIT
+            )
+            AnalyticsSnapshot(
+                hasAnyRecords = true,
+                config = config,
+                report = report
             )
         }
     }.flowOn(Dispatchers.Default)
@@ -65,15 +107,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         repository.observeImportBatches(),
         importStatusFlow
     ) { analytics, batches, status ->
+        val report = analytics.report
         MainUiState(
+            hasAnyRecords = analytics.hasAnyRecords,
             isImporting = status.isImporting,
             isClearing = status.isClearing,
             importingProcessedCount = status.processedCount,
             lastOutcome = status.lastOutcome,
             errorMessage = status.errorMessage,
-            filter = analytics.filter,
-            summary = analytics.summary,
-            topArtists = analytics.topArtists,
+            filter = report?.effectiveFilter ?: analytics.config.filter,
+            periodSelection = report?.periodSelection ?: analytics.config.periodSelection,
+            availableYears = report?.availableYears.orEmpty(),
+            rankingCategory = analytics.config.rankingCategory,
+            rankingSortMetric = analytics.config.rankingSortMetric,
+            summary = report?.summary,
+            yearlyTrends = report?.yearlyTrends.orEmpty(),
+            monthlyTrends = report?.monthlyTrends.orEmpty(),
+            topTracks = report?.topTracks.orEmpty(),
+            topArtists = report?.topArtists.orEmpty(),
+            topAlbums = report?.topAlbums.orEmpty(),
+            deviceBreakdown = report?.deviceBreakdown.orEmpty(),
             importBatches = batches
         )
     }.stateIn(
@@ -123,13 +176,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleMinDuration30s(onlyOver30s: Boolean) {
-        filterFlow.value = filterFlow.value.copy(
-            minMsPlayed = if (onlyOver30s) AnalyticsFilter.DEFAULT_MIN_MS_PLAYED else 0L
+        queryConfigFlow.value = queryConfigFlow.value.copy(
+            filter = queryConfigFlow.value.filter.copy(
+                minMsPlayed = if (onlyOver30s) AnalyticsFilter.DEFAULT_MIN_MS_PLAYED else 0L
+            )
         )
     }
 
     fun toggleIncludePodcasts(include: Boolean) {
-        filterFlow.value = filterFlow.value.copy(includePodcasts = include)
+        queryConfigFlow.value = queryConfigFlow.value.copy(
+            filter = queryConfigFlow.value.filter.copy(includePodcasts = include)
+        )
+    }
+
+    fun toggleIncludeVideoTracks(include: Boolean) {
+        queryConfigFlow.value = queryConfigFlow.value.copy(
+            filter = queryConfigFlow.value.filter.copy(includeVideoTracks = include)
+        )
+    }
+
+    fun selectPeriod(selection: PeriodSelection) {
+        queryConfigFlow.value = queryConfigFlow.value.copy(periodSelection = selection)
+    }
+
+    fun selectRankingCategory(category: RankingCategory) {
+        queryConfigFlow.value = queryConfigFlow.value.copy(rankingCategory = category)
+    }
+
+    fun selectRankingSortMetric(metric: RankingSortMetric) {
+        queryConfigFlow.value = queryConfigFlow.value.copy(rankingSortMetric = metric)
     }
 
     fun clearAllData() {
@@ -141,6 +216,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 repository.clearAllData()
                 importStatusFlow.value = ImportStatus()
+                queryConfigFlow.value = queryConfigFlow.value.copy(periodSelection = PeriodSelection.AllTime)
             } catch (e: CancellationException) {
                 importStatusFlow.value = importStatusFlow.value.copy(isClearing = false)
                 throw e
@@ -168,6 +244,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             "ファイルの読み込みまたは保存に失敗しました。既存データは保持されています。"
     }
 
+    private data class AnalyticsQueryConfig(
+        val filter: AnalyticsFilter = AnalyticsFilter(),
+        val periodSelection: PeriodSelection = PeriodSelection.AllTime,
+        val rankingCategory: RankingCategory = RankingCategory.ARTISTS,
+        val rankingSortMetric: RankingSortMetric = RankingSortMetric.BY_TIME
+    )
+
     private data class ImportStatus(
         val isImporting: Boolean = false,
         val isClearing: Boolean = false,
@@ -177,8 +260,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     private data class AnalyticsSnapshot(
-        val filter: AnalyticsFilter,
-        val summary: SummaryStats?,
-        val topArtists: List<RankedItem>
+        val hasAnyRecords: Boolean,
+        val config: AnalyticsQueryConfig,
+        val report: DashboardReport?
     )
+
+    companion object {
+        private const val RANKING_LIMIT = 50
+    }
 }

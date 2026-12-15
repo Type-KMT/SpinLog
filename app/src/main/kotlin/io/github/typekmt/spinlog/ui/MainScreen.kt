@@ -5,24 +5,36 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.BarChart
+import androidx.compose.material.icons.rounded.Dashboard
+import androidx.compose.material.icons.rounded.Leaderboard
+import androidx.compose.material.icons.rounded.Storage
+import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -30,18 +42,51 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import io.github.typekmt.spinlog.core.model.AnalyticsFilter
+import io.github.typekmt.spinlog.core.model.RankingCategory
+import io.github.typekmt.spinlog.core.model.RankingSortMetric
+import io.github.typekmt.spinlog.ui.components.DeviceBreakdownCard
+import io.github.typekmt.spinlog.ui.components.FilterChipRow
+import io.github.typekmt.spinlog.ui.components.HeroSummaryCard
+import io.github.typekmt.spinlog.ui.components.MetricStatGrid
+import io.github.typekmt.spinlog.ui.components.PeriodSelectorStrip
+import io.github.typekmt.spinlog.ui.components.RankingRowCard
+import io.github.typekmt.spinlog.ui.components.TrendBarChartCard
+import io.github.typekmt.spinlog.ui.components.TrendBarEntry
+import io.github.typekmt.spinlog.ui.components.formatHours
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
+
+private enum class MainTab(val label: String, val icon: ImageVector) {
+    OVERVIEW("ホーム", Icons.Rounded.Dashboard),
+    TRENDS("推移", Icons.Rounded.BarChart),
+    RANKINGS("ランキング", Icons.Rounded.Leaderboard),
+    DATA("データ", Icons.Rounded.Storage)
+}
+
+private enum class TrendGranularity(val label: String) {
+    YEARLY("年別"),
+    MONTHLY("月別")
+}
+
+private val IMPORT_TIME_FORMATTER: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("yyyy/MM/dd HH:mm", Locale.US)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MainScreen(viewModel: MainViewModel) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    var selectedTab by rememberSaveable { mutableStateOf(MainTab.OVERVIEW) }
+    var trendGranularity by rememberSaveable { mutableStateOf(TrendGranularity.MONTHLY) }
     var showResetDialog by remember { mutableStateOf(false) }
     val isBusy = state.isImporting || state.isClearing
 
@@ -53,139 +98,101 @@ fun MainScreen(viewModel: MainViewModel) {
         }
     }
 
+    val launchFilePicker = {
+        filePickerLauncher.launch(
+            arrayOf("application/zip", "application/json", "application/octet-stream", "*/*")
+        )
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
                 title = {
-                    Text(
-                        text = "SpinLog",
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-            )
-        }
-    ) { innerPadding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .padding(horizontal = 16.dp, vertical = 12.dp)
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Text(
-                text = "Spotify Extended Streaming History の ZIP または JSON を端末内でローカル取り込みします（IPアドレスは保存されません）。",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Button(
-                    enabled = !isBusy,
-                    onClick = {
-                        filePickerLauncher.launch(
-                            arrayOf("application/zip", "application/json", "application/octet-stream", "*/*")
-                        )
-                    }
-                ) {
-                    Text(if (state.summary == null) "ZIP / JSON を取り込む" else "新しい ZIP で更新（マージ）")
-                }
-
-                if (state.summary != null) {
-                    OutlinedButton(
-                        enabled = !isBusy,
-                        onClick = { showResetDialog = true }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Text("初期化")
-                    }
-                }
-            }
-
-            if (state.isImporting) {
-                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                Text(
-                    text = "取り込み中... ${state.importingProcessedCount} 件処理済み",
-                    style = MaterialTheme.typography.labelLarge
-                )
-            } else if (state.isClearing) {
-                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                Text(
-                    text = "データを初期化中...",
-                    style = MaterialTheme.typography.labelLarge
-                )
-            }
-
-            state.errorMessage?.let { err ->
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)
-                ) {
-                    Text(
-                        text = err,
-                        modifier = Modifier.padding(12.dp),
-                        color = MaterialTheme.colorScheme.onErrorContainer
-                    )
-                }
-            }
-
-            state.lastOutcome?.let { outcome ->
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text("直近の取り込み結果", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                        Text("ファイル: ${outcome.sourceDisplayName}（${outcome.filesProcessed} JSON）")
-                        Text("新規追加: ${outcome.insertedCount} 件 / 重複スキップ: ${outcome.duplicateSkippedCount} 件")
-                        if (outcome.invalidRecordCount > 0) {
-                            Text("不正レコード除外: ${outcome.invalidRecordCount} 件")
-                        }
-                    }
-                }
-            }
-
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                val onlyOver30s = state.filter.minMsPlayed >= AnalyticsFilter.DEFAULT_MIN_MS_PLAYED
-                FilterChip(
-                    selected = onlyOver30s,
-                    onClick = { viewModel.toggleMinDuration30s(!onlyOver30s) },
-                    label = { Text("30秒以上のみ") }
-                )
-                FilterChip(
-                    selected = state.filter.includePodcasts,
-                    onClick = { viewModel.toggleIncludePodcasts(!state.filter.includePodcasts) },
-                    label = { Text("ポッドキャスト含む") }
-                )
-            }
-
-            state.summary?.let { summary ->
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("集計サマリー", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                         Text(
-                            text = String.format(Locale.US, "%.1f 時間", summary.totalHours),
-                            style = MaterialTheme.typography.headlineMedium,
-                            fontWeight = FontWeight.ExtraBold,
-                            color = MaterialTheme.colorScheme.primary
+                            text = "SpinLog",
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Black
                         )
-                        Text("再生回数: ${summary.totalPlays} 回")
-                        Text("ユニーク曲数: ${summary.uniqueTitles} / アーティスト: ${summary.uniqueCreators} / アルバム: ${summary.uniqueAlbums}")
-                    }
-                }
-            }
-
-            if (state.topArtists.isNotEmpty()) {
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("Top 5 アーティスト（再生時間順）", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                        state.topArtists.forEachIndexed { index, item ->
-                            val hours = item.totalMsPlayed / 3_600_000.0
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = MaterialTheme.colorScheme.secondaryContainer
+                        ) {
                             Text(
-                                text = String.format(Locale.US, "%d. %s — %.1f時間（%d回）", index + 1, item.title, hours, item.playCount),
-                                style = MaterialTheme.typography.bodyMedium
+                                text = "Local",
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer
                             )
                         }
                     }
                 }
+            )
+        },
+        bottomBar = {
+            if (state.hasAnyRecords) {
+                NavigationBar {
+                    MainTab.entries.forEach { tab ->
+                        NavigationBarItem(
+                            selected = selectedTab == tab,
+                            onClick = { selectedTab = tab },
+                            icon = { Icon(imageVector = tab.icon, contentDescription = tab.label) },
+                            label = { Text(tab.label) }
+                        )
+                    }
+                }
             }
-
-            Spacer(modifier = Modifier.height(16.dp))
+        }
+    ) { innerPadding ->
+        if (!state.hasAnyRecords) {
+            EmptyOnboardingContent(
+                state = state,
+                isBusy = isBusy,
+                onImportClick = launchFilePicker,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+            )
+        } else {
+            when (selectedTab) {
+                MainTab.OVERVIEW -> OverviewTabContent(
+                    state = state,
+                    viewModel = viewModel,
+                    onOpenRankings = { selectedTab = MainTab.RANKINGS },
+                    onOpenTrends = { selectedTab = MainTab.TRENDS },
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                )
+                MainTab.TRENDS -> TrendsTabContent(
+                    state = state,
+                    viewModel = viewModel,
+                    granularity = trendGranularity,
+                    onGranularityChange = { trendGranularity = it },
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                )
+                MainTab.RANKINGS -> RankingsTabContent(
+                    state = state,
+                    viewModel = viewModel,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                )
+                MainTab.DATA -> DataTabContent(
+                    state = state,
+                    isBusy = isBusy,
+                    onImportClick = launchFilePicker,
+                    onResetRequest = { showResetDialog = true },
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                )
+            }
         }
     }
 
@@ -209,6 +216,597 @@ fun MainScreen(viewModel: MainViewModel) {
                     Text("キャンセル")
                 }
             }
+        )
+    }
+}
+
+@Composable
+private fun EmptyOnboardingContent(
+    state: MainUiState,
+    isBusy: Boolean,
+    onImportClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    LazyColumn(
+        modifier = modifier,
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        item {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = MaterialTheme.shapes.extraLarge,
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.primaryContainer
+                )
+            ) {
+                Column(
+                    modifier = Modifier.padding(24.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text(
+                        text = "あなたのSpotify再生履歴を\n端末内だけで可視化",
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                    )
+                    Text(
+                        text = "Spotify Extended Streaming History の標準ZIP（my_spotify_data.zip）またはJSONを選択してください。IPアドレスは破棄され、外部送信は一切行いません。",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
+                    )
+                    Button(
+                        enabled = !isBusy,
+                        onClick = onImportClick,
+                        shape = RoundedCornerShape(50)
+                    ) {
+                        Icon(imageVector = Icons.Rounded.UploadFile, contentDescription = null)
+                        Spacer(modifier = Modifier.padding(horizontal = 4.dp))
+                        Text("ZIP / JSON を取り込む")
+                    }
+                }
+            }
+        }
+
+        if (state.isImporting) {
+            item {
+                ImportProgressCard(processedCount = state.importingProcessedCount, isClearing = false)
+            }
+        }
+
+        state.errorMessage?.let { err ->
+            item { ErrorBannerCard(message = err) }
+        }
+    }
+}
+
+@Composable
+private fun OverviewTabContent(
+    state: MainUiState,
+    viewModel: MainViewModel,
+    onOpenRankings: () -> Unit,
+    onOpenTrends: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    LazyColumn(
+        modifier = modifier,
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        if (state.isImporting || state.isClearing) {
+            item {
+                ImportProgressCard(
+                    processedCount = state.importingProcessedCount,
+                    isClearing = state.isClearing
+                )
+            }
+        }
+
+        state.errorMessage?.let { err ->
+            item { ErrorBannerCard(message = err) }
+        }
+
+        item {
+            PeriodSelectorStrip(
+                selected = state.periodSelection,
+                availableYears = state.availableYears,
+                onSelect = viewModel::selectPeriod
+            )
+        }
+
+        item {
+            FilterChipRow(
+                filter = state.filter,
+                onToggleMin30s = viewModel::toggleMinDuration30s,
+                onTogglePodcasts = viewModel::toggleIncludePodcasts,
+                onToggleVideoTracks = viewModel::toggleIncludeVideoTracks
+            )
+        }
+
+        state.summary?.let { summary ->
+            item {
+                HeroSummaryCard(
+                    summary = summary,
+                    periodSelection = state.periodSelection,
+                    zoneId = state.filter.zoneId
+                )
+            }
+            item {
+                MetricStatGrid(summary = summary)
+            }
+        }
+
+        if (state.yearlyTrends.isNotEmpty()) {
+            item {
+                val yearlyEntries = state.yearlyTrends.map { bucket ->
+                    TrendBarEntry(
+                        shortLabel = "${bucket.year}",
+                        fullLabel = "${bucket.year}年",
+                        playCount = bucket.playCount,
+                        totalMsPlayed = bucket.totalMsPlayed
+                    )
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TrendBarChartCard(
+                        title = "年別リスニング推移",
+                        entries = yearlyEntries,
+                        metric = RankingSortMetric.BY_TIME
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        TextButton(onClick = onOpenTrends) {
+                            Text("月別・詳細推移を見る")
+                        }
+                    }
+                }
+            }
+        }
+
+        if (state.deviceBreakdown.isNotEmpty()) {
+            item {
+                DeviceBreakdownCard(devices = state.deviceBreakdown)
+            }
+        }
+
+        if (state.topArtists.isNotEmpty()) {
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Top 5 アーティスト",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    TextButton(onClick = onOpenRankings) {
+                        Text("すべて見る")
+                    }
+                }
+            }
+            val topFive = state.topArtists.take(5)
+            val maxVal = topFive.firstOrNull()?.let {
+                if (state.rankingSortMetric == RankingSortMetric.BY_TIME) it.totalMsPlayed else it.playCount.toLong()
+            } ?: 1L
+            itemsIndexed(topFive, key = { _, item -> "overview_${item.key}" }) { idx, item ->
+                RankingRowCard(
+                    rank = idx + 1,
+                    item = item,
+                    maxMetricValue = maxVal,
+                    sortMetric = state.rankingSortMetric
+                )
+            }
+        }
+
+        item { Spacer(modifier = Modifier.height(12.dp)) }
+    }
+}
+
+@Composable
+private fun TrendsTabContent(
+    state: MainUiState,
+    viewModel: MainViewModel,
+    granularity: TrendGranularity,
+    onGranularityChange: (TrendGranularity) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val entries = remember(state.yearlyTrends, state.monthlyTrends, granularity) {
+        when (granularity) {
+            TrendGranularity.YEARLY -> state.yearlyTrends.map { b ->
+                TrendBarEntry(
+                    shortLabel = "${b.year}",
+                    fullLabel = "${b.year}年",
+                    playCount = b.playCount,
+                    totalMsPlayed = b.totalMsPlayed
+                )
+            }
+            TrendGranularity.MONTHLY -> state.monthlyTrends.map { b ->
+                TrendBarEntry(
+                    shortLabel = String.format(Locale.US, "%02d/%02d", b.year % 100, b.month),
+                    fullLabel = String.format(Locale.US, "%d年%d月", b.year, b.month),
+                    playCount = b.playCount,
+                    totalMsPlayed = b.totalMsPlayed
+                )
+            }
+        }
+    }
+
+    LazyColumn(
+        modifier = modifier,
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            PeriodSelectorStrip(
+                selected = state.periodSelection,
+                availableYears = state.availableYears,
+                onSelect = viewModel::selectPeriod
+            )
+        }
+
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TrendGranularity.entries.forEach { g ->
+                        FilterChip(
+                            selected = granularity == g,
+                            onClick = { onGranularityChange(g) },
+                            shape = RoundedCornerShape(50),
+                            label = { Text(g.label) }
+                        )
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = state.rankingSortMetric == RankingSortMetric.BY_TIME,
+                        onClick = { viewModel.selectRankingSortMetric(RankingSortMetric.BY_TIME) },
+                        shape = RoundedCornerShape(50),
+                        label = { Text("時間") }
+                    )
+                    FilterChip(
+                        selected = state.rankingSortMetric == RankingSortMetric.BY_PLAYS,
+                        onClick = { viewModel.selectRankingSortMetric(RankingSortMetric.BY_PLAYS) },
+                        shape = RoundedCornerShape(50),
+                        label = { Text("回数") }
+                    )
+                }
+            }
+        }
+
+        item {
+            TrendBarChartCard(
+                title = if (granularity == TrendGranularity.YEARLY) "年別推移" else "月別推移",
+                entries = entries,
+                metric = state.rankingSortMetric
+            )
+        }
+
+        if (entries.isNotEmpty()) {
+            item {
+                Text(
+                    text = "期間別内訳（新しい順）",
+                    style = MaterialTheme.typography.titleMedium
+                )
+            }
+            val reversed = entries.asReversed()
+            itemsIndexed(reversed, key = { _, e -> "trend_${e.fullLabel}" }) { _, entry ->
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = MaterialTheme.shapes.medium,
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceContainer
+                    )
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = entry.fullLabel,
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                        Text(
+                            text = String.format(
+                                Locale.US,
+                                "%s / %,d回",
+                                formatHours(entry.totalMsPlayed),
+                                entry.playCount
+                            ),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+        }
+
+        item { Spacer(modifier = Modifier.height(12.dp)) }
+    }
+}
+
+@Composable
+private fun RankingsTabContent(
+    state: MainUiState,
+    viewModel: MainViewModel,
+    modifier: Modifier = Modifier
+) {
+    val items = state.activeRankings
+    val maxMetric = items.firstOrNull()?.let {
+        if (state.rankingSortMetric == RankingSortMetric.BY_TIME) it.totalMsPlayed else it.playCount.toLong()
+    } ?: 1L
+
+    LazyColumn(
+        modifier = modifier,
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        item {
+            PeriodSelectorStrip(
+                selected = state.periodSelection,
+                availableYears = state.availableYears,
+                onSelect = viewModel::selectPeriod
+            )
+        }
+
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilterChip(
+                    selected = state.rankingCategory == RankingCategory.ARTISTS,
+                    onClick = { viewModel.selectRankingCategory(RankingCategory.ARTISTS) },
+                    shape = RoundedCornerShape(50),
+                    label = { Text("アーティスト") }
+                )
+                FilterChip(
+                    selected = state.rankingCategory == RankingCategory.TRACKS,
+                    onClick = { viewModel.selectRankingCategory(RankingCategory.TRACKS) },
+                    shape = RoundedCornerShape(50),
+                    label = { Text("曲") }
+                )
+                FilterChip(
+                    selected = state.rankingCategory == RankingCategory.ALBUMS,
+                    onClick = { viewModel.selectRankingCategory(RankingCategory.ALBUMS) },
+                    shape = RoundedCornerShape(50),
+                    label = { Text("アルバム") }
+                )
+            }
+        }
+
+        item {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(
+                    selected = state.rankingSortMetric == RankingSortMetric.BY_TIME,
+                    onClick = { viewModel.selectRankingSortMetric(RankingSortMetric.BY_TIME) },
+                    shape = RoundedCornerShape(50),
+                    label = { Text("再生時間順") }
+                )
+                FilterChip(
+                    selected = state.rankingSortMetric == RankingSortMetric.BY_PLAYS,
+                    onClick = { viewModel.selectRankingSortMetric(RankingSortMetric.BY_PLAYS) },
+                    shape = RoundedCornerShape(50),
+                    label = { Text("再生回数順") }
+                )
+            }
+        }
+
+        if (items.isEmpty()) {
+            item {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = MaterialTheme.shapes.large,
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceContainer
+                    )
+                ) {
+                    Text(
+                        text = "現在のフィルタ・期間条件に一致する項目がありません。",
+                        modifier = Modifier.padding(20.dp),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        } else {
+            itemsIndexed(items, key = { _, item -> "rank_${state.rankingCategory.name}_${item.key}" }) { idx, item ->
+                RankingRowCard(
+                    rank = idx + 1,
+                    item = item,
+                    maxMetricValue = maxMetric,
+                    sortMetric = state.rankingSortMetric
+                )
+            }
+        }
+
+        item { Spacer(modifier = Modifier.height(12.dp)) }
+    }
+}
+
+@Composable
+private fun DataTabContent(
+    state: MainUiState,
+    isBusy: Boolean,
+    onImportClick: () -> Unit,
+    onResetRequest: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    LazyColumn(
+        modifier = modifier,
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = MaterialTheme.shapes.extraLarge,
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                )
+            ) {
+                Column(
+                    modifier = Modifier.padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "ローカルデータ管理",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    Text(
+                        text = "新しい Spotify Extended Streaming History の標準ZIPまたはJSONを取り込むと、重複を自動スキップして差分のみ追加されます（IPアドレスは保存されません）。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(
+                            enabled = !isBusy,
+                            onClick = onImportClick,
+                            shape = RoundedCornerShape(50)
+                        ) {
+                            Text("新しい ZIP で更新（マージ）")
+                        }
+                        OutlinedButton(
+                            enabled = !isBusy,
+                            onClick = onResetRequest,
+                            shape = RoundedCornerShape(50)
+                        ) {
+                            Text("初期化")
+                        }
+                    }
+                }
+            }
+        }
+
+        if (state.isImporting || state.isClearing) {
+            item {
+                ImportProgressCard(
+                    processedCount = state.importingProcessedCount,
+                    isClearing = state.isClearing
+                )
+            }
+        }
+
+        state.errorMessage?.let { err ->
+            item { ErrorBannerCard(message = err) }
+        }
+
+        state.lastOutcome?.let { outcome ->
+            item {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = MaterialTheme.shapes.large,
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceContainer
+                    )
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "直近の取り込み結果",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text("ファイル: ${outcome.sourceDisplayName}（${outcome.filesProcessed} JSON）")
+                        Text("新規追加: ${outcome.insertedCount} 件 / 重複スキップ: ${outcome.duplicateSkippedCount} 件")
+                        if (outcome.invalidRecordCount > 0) {
+                            Text("不正レコード除外: ${outcome.invalidRecordCount} 件")
+                        }
+                    }
+                }
+            }
+        }
+
+        if (state.importBatches.isNotEmpty()) {
+            item {
+                Text(
+                    text = "取り込み履歴（${state.importBatches.size}回）",
+                    style = MaterialTheme.typography.titleMedium
+                )
+            }
+            itemsIndexed(state.importBatches, key = { _, b -> "batch_${b.id}" }) { _, batch ->
+                val dateText = Instant.ofEpochMilli(batch.importedAtEpochMs)
+                    .atZone(ZoneId.systemDefault())
+                    .format(IMPORT_TIME_FORMATTER)
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = MaterialTheme.shapes.medium,
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceContainer
+                    )
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = batch.sourceDisplayName,
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                        Text(
+                            text = "$dateText ・ 新規 ${batch.insertedCount} 件 / 重複 ${batch.duplicateSkippedCount} 件（${batch.filesProcessed} JSON）",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        }
+
+        item { Spacer(modifier = Modifier.height(12.dp)) }
+    }
+}
+
+@Composable
+private fun ImportProgressCard(processedCount: Int, isClearing: Boolean) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.large,
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+        )
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            Text(
+                text = if (isClearing) {
+                    "データを初期化中..."
+                } else {
+                    "取り込み中... ${String.format(Locale.US, "%,d", processedCount)} 件処理済み"
+                },
+                style = MaterialTheme.typography.labelLarge
+            )
+        }
+    }
+}
+
+@Composable
+private fun ErrorBannerCard(message: String) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.large,
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.errorContainer
+        )
+    ) {
+        Text(
+            text = message,
+            modifier = Modifier.padding(14.dp),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onErrorContainer
         )
     }
 }
