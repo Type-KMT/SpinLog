@@ -23,6 +23,7 @@ import androidx.compose.material.icons.rounded.BarChart
 import androidx.compose.material.icons.rounded.Dashboard
 import androidx.compose.material.icons.rounded.Leaderboard
 import androidx.compose.material.icons.rounded.Storage
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -57,6 +58,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.typekmt.spinlog.core.model.DeepDiveTarget
+import io.github.typekmt.spinlog.core.model.PeriodSelection
 import io.github.typekmt.spinlog.core.model.RankingCategory
 import io.github.typekmt.spinlog.core.model.RankingSortMetric
 import io.github.typekmt.spinlog.ui.components.DeepDiveContent
@@ -64,6 +66,10 @@ import io.github.typekmt.spinlog.ui.components.DeviceBreakdownCard
 import io.github.typekmt.spinlog.ui.components.TimelineTabContent
 import io.github.typekmt.spinlog.ui.components.FilterChipRow
 import io.github.typekmt.spinlog.ui.components.HeroSummaryCard
+import io.github.typekmt.spinlog.ui.components.ListeningClockCard
+import io.github.typekmt.spinlog.ui.components.LowSkipFavoritesCard
+import io.github.typekmt.spinlog.ui.components.RediscoveryCard
+import io.github.typekmt.spinlog.ui.components.WeekdayHourHeatmapCard
 import io.github.typekmt.spinlog.ui.components.MetricStatGrid
 import io.github.typekmt.spinlog.ui.components.PeriodSelectorStrip
 import io.github.typekmt.spinlog.ui.components.RankingRowCard
@@ -151,6 +157,7 @@ fun MainScreen(viewModel: MainViewModel) {
     var selectedTab by rememberSaveable { mutableStateOf(MainTab.OVERVIEW) }
     var trendGranularity by rememberSaveable { mutableStateOf(TrendGranularity.MONTHLY) }
     var showResetDialog by remember { mutableStateOf(false) }
+    var showWrappedExportDialog by remember { mutableStateOf(false) }
     val isBusy = state.isBusy
     val branch = resolveMainScreenBranch(state, selectedTab)
 
@@ -173,6 +180,20 @@ fun MainScreen(viewModel: MainViewModel) {
         filePickerLauncher.launch(
             arrayOf("application/zip", "application/json", "application/octet-stream", "*/*")
         )
+    }
+
+    val wrappedExportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("image/png")
+    ) { uri: Uri? ->
+        if (uri != null) {
+            viewModel.exportWrappedImage(uri)
+        }
+    }
+
+    val requestWrappedExport = {
+        if (!state.isBusy) {
+            showWrappedExportDialog = true
+        }
     }
 
     val activeDeepDive = state.deepDiveReport
@@ -295,6 +316,7 @@ fun MainScreen(viewModel: MainViewModel) {
                                 selectedTab = MainTab.RANKINGS
                             },
                             onOpenTrends = { selectedTab = MainTab.TRENDS },
+                            onExportWrapped = requestWrappedExport,
                             modifier = Modifier
                                 .fillMaxSize()
                                 .padding(innerPadding)
@@ -382,11 +404,41 @@ fun MainScreen(viewModel: MainViewModel) {
         }
     }
 
+    if (showWrappedExportDialog) {
+        AlertDialog(
+            onDismissRequest = { showWrappedExportDialog = false },
+            title = { Text("Wrapped PNG を書き出す前に") },
+            text = {
+                Text(
+                    "画像は端末内だけでローカル生成され、SpinLog 自身は外部通信を行いません（オフライン専用モードの契約は維持されます）。\n\n" +
+                        "・画像には曲名・アーティスト名・聴取統計が含まれます（IPアドレスやアカウントIDは含まれません）。\n" +
+                        "・次の保存先選択（SAF）で Google Drive などのクラウド対応保存先を選ぶと、選択先プロバイダによりクラウド同期される場合があります。\n" +
+                        "・厳密な端末内保存を希望する場合は、端末内ローカルフォルダ（ダウンロード等）を選択してください。"
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showWrappedExportDialog = false
+                        wrappedExportLauncher.launch("spinlog_wrapped.png")
+                    }
+                ) {
+                    Text("保存先を選択")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showWrappedExportDialog = false }) {
+                    Text("キャンセル")
+                }
+            }
+        )
+    }
+
     if (showResetDialog) {
         AlertDialog(
             onDismissRequest = { showResetDialog = false },
             title = { Text("取り込みデータを初期化しますか？") },
-            text = { Text("端末内DBに保存された再生履歴および取り込み履歴をすべて削除します。元のZIPファイルは削除されません。") },
+            text = { Text("端末内DBに保存された再生履歴・取り込み履歴およびアートワークキャッシュをすべて削除します。元のZIPファイルや、すでにユーザーが書き出し保存したWrapped PNG画像は削除されません。") },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -524,6 +576,7 @@ private fun OverviewTabContent(
     viewModel: MainViewModel,
     onOpenArtistRankings: () -> Unit,
     onOpenTrends: () -> Unit,
+    onExportWrapped: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val scopeCaption = formatPeriodScopeCaption(
@@ -579,6 +632,55 @@ private fun OverviewTabContent(
             }
             item {
                 MetricStatGrid(summary = summary)
+            }
+            item {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = MaterialTheme.shapes.extraLarge,
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.secondaryContainer
+                    )
+                ) {
+                    Column(
+                        modifier = Modifier.padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Wrapped シェア画像（端末内生成）",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                        Text(
+                            text = "選択中の期間のサマリーと Top 5（曲名・アーティスト名・聴取統計）を端末内だけで PNG 生成します。アプリ自身は外部送信しませんが、クラウド対応の保存先を選ぶと同期され得るため、厳密な端末内保存はローカル保存先をご利用ください。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f)
+                        )
+                        Button(
+                            enabled = !state.isBusy && !state.isExportingWrapped,
+                            onClick = onExportWrapped,
+                            shape = RoundedCornerShape(50)
+                        ) {
+                            Icon(imageVector = Icons.Rounded.Image, contentDescription = null)
+                            Spacer(modifier = Modifier.padding(horizontal = 4.dp))
+                            Text(if (state.isExportingWrapped) "書き出し中…" else "Wrapped PNG を書き出す")
+                        }
+                        state.wrappedExportMessage?.let { msg ->
+                            Text(
+                                text = msg,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        state.wrappedExportError?.let { err ->
+                            Text(
+                                text = err,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    }
+                }
             }
         }
 
@@ -789,6 +891,29 @@ private fun TrendsTabContent(
                         )
                     }
                 }
+            }
+        }
+
+        state.insights?.let { insights ->
+            item {
+                ListeningClockCard(insights = insights)
+            }
+            item {
+                WeekdayHourHeatmapCard(insights = insights)
+            }
+            item {
+                RediscoveryCard(
+                    insights = insights,
+                    onOpenDeepDive = { target ->
+                        viewModel.openDeepDive(target, PeriodSelection.AllTime)
+                    }
+                )
+            }
+            item {
+                LowSkipFavoritesCard(
+                    insights = insights,
+                    onOpenDeepDive = viewModel::openDeepDive
+                )
             }
         }
 

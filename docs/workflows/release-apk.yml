@@ -1,0 +1,475 @@
+name: Release APK (Draft)
+
+# SECURITY & ACTIVATION NOTES:
+# - Stored in docs/workflows/ because automation PATs intentionally omit `workflow` scope.
+# - Activation under .github/workflows/ requires a separate owner-approved PR without changing automation PAT scopes.
+# - Strictly manual (`workflow_dispatch` only) and MUST be dispatched from the protected `main` branch
+#   so only the trusted workflow definition on `main` executes.
+# - Build, optional signing, and Draft Release creation run in 3 SEPARATE jobs on FRESH runners:
+#     1. `build-unsigned-apk` (`contents: read`): runs Gradle tests & unsigned APK build (ZERO signing secrets).
+#     2. `sign-apk` (`contents: read`, protected environment `release-signing`): opt-in only (`enable_signing=true`),
+#        runs on a fresh runner with NO repository checkout, NO Gradle, and NO repository scripts.
+#        Fails closed if any secret is missing or artifact/tag verification fails.
+#     3. `create-draft-release` (`contents: write`): fresh runner, re-verifies remote tag (including annotated tags),
+#        verifies artifact SHA-256 checksums, distinguishes HTTP 404 from API/auth errors, and creates a Draft Release
+#        with `--draft --verify-tag`.
+# - Pre-activation prerequisites: enable branch protection on `main`, tag immutability protection on `v*` tags,
+#   and required reviewers on the `release-signing` GitHub Environment (restricted to `main`).
+# - Unsigned APKs produced when `enable_signing` is false CANNOT be installed normally on standard Android devices.
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Existing trusted release tag (e.g. v0.4.0); must already exist and match expected_commit_sha'
+        required: true
+        type: string
+      expected_commit_sha:
+        description: 'Approved full 40-char commit SHA matching the tag and checkout target'
+        required: true
+        type: string
+      enable_signing:
+        description: 'Explicitly opt in to APK signing in protected environment release-signing (default false; fails closed)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-apk-${{ inputs.release_tag }}
+  cancel-in-progress: false
+
+jobs:
+  build-unsigned-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      verified_tag: ${{ steps.verify.outputs.verified_tag }}
+      verified_sha: ${{ steps.verify.outputs.verified_sha }}
+      unsigned_apk_filename: ${{ steps.package.outputs.unsigned_apk_filename }}
+      unsigned_apk_sha256: ${{ steps.package.outputs.unsigned_apk_sha256 }}
+
+    steps:
+      - name: Validate trusted workflow ref and input formats
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          EXPECTED_SHA: ${{ inputs.expected_commit_sha }}
+          GITHUB_REF_FULL: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_FULL}" != "refs/heads/main" ]]; then
+            echo "ERROR: Workflow must be dispatched from protected refs/heads/main (got ${GITHUB_REF_FULL})." >&2
+            exit 1
+          fi
+          if [[ ! "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: Invalid release_tag format: ${RELEASE_TAG}" >&2
+            exit 1
+          fi
+          if [[ ! "${EXPECTED_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "ERROR: expected_commit_sha must be a 40-char lowercase hex SHA." >&2
+            exit 1
+          fi
+
+      - name: Verify remote tag resolves to expected_commit_sha before checkout
+        id: verify
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          EXPECTED_SHA: ${{ inputs.expected_commit_sha }}
+        run: |
+          set -euo pipefail
+          RESOLVED_SHA="$(python3 - <<'PY'
+          import json, os, sys, urllib.error, urllib.request
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["RELEASE_TAG"]
+          token = os.environ["GH_TOKEN"]
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+          }
+
+          def api_get(path):
+              req = urllib.request.Request(f"https://api.github.com/repos/{repo}/{path}", headers=headers)
+              try:
+                  with urllib.request.urlopen(req, timeout=20) as resp:
+                      return resp.status, json.loads(resp.read().decode("utf-8"))
+              except urllib.error.HTTPError as e:
+                  sys.stderr.write(f"ERROR: GitHub API {path} returned HTTP {e.code}\n")
+                  sys.exit(1)
+              except Exception as e:
+                  sys.stderr.write(f"ERROR: GitHub API {path} failed: {e}\n")
+                  sys.exit(1)
+
+          _, ref_data = api_get(f"git/ref/tags/{tag}")
+          obj = ref_data.get("object", {})
+          obj_type = obj.get("type")
+          obj_sha = obj.get("sha")
+          hops = 0
+          while obj_type == "tag":
+              hops += 1
+              if hops > 5:
+                  sys.stderr.write("ERROR: Excessive annotated tag indirection.\n")
+                  sys.exit(1)
+              _, tag_data = api_get(f"git/tags/{obj_sha}")
+              obj = tag_data.get("object", {})
+              obj_type = obj.get("type")
+              obj_sha = obj.get("sha")
+          if obj_type != "commit" or not obj_sha:
+              sys.stderr.write(f"ERROR: Tag {tag} did not resolve to a commit (type={obj_type}).\n")
+              sys.exit(1)
+          print(obj_sha)
+          PY
+          )"
+          if [[ "${RESOLVED_SHA}" != "${EXPECTED_SHA}" ]]; then
+            echo "ERROR: Remote tag ${RELEASE_TAG} resolved to ${RESOLVED_SHA}, expected ${EXPECTED_SHA}." >&2
+            exit 1
+          fi
+          echo "verified_tag=${RELEASE_TAG}" >> "${GITHUB_OUTPUT}"
+          echo "verified_sha=${RESOLVED_SHA}" >> "${GITHUB_OUTPUT}"
+
+      - name: Checkout approved commit SHA (read-only, no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.expected_commit_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify checked-out HEAD matches verified commit SHA
+        env:
+          VERIFIED_SHA: ${{ steps.verify.outputs.verified_sha }}
+        run: |
+          set -euo pipefail
+          HEAD_SHA="$(git rev-parse HEAD)"
+          if [[ "${HEAD_SHA}" != "${VERIFIED_SHA}" ]]; then
+            echo "ERROR: Checked-out HEAD (${HEAD_SHA}) does not match verified SHA (${VERIFIED_SHA})." >&2
+            exit 1
+          fi
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run full unit test gate before building APK
+        run: ./gradlew test :app:compileDebugKotlin --no-daemon --stacktrace
+
+      - name: Build unsigned release APK
+        run: ./gradlew :app:assembleRelease --no-daemon --stacktrace
+
+      - name: Package unsigned APK and record SHA-256 checksum
+        id: package
+        env:
+          RELEASE_TAG: ${{ steps.verify.outputs.verified_tag }}
+        run: |
+          set -euo pipefail
+          UNSIGNED_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
+          APK_NAME="spinlog-${RELEASE_TAG}-release-unsigned.apk"
+          mkdir -p dist
+          cp "${UNSIGNED_APK}" "dist/${APK_NAME}"
+          (cd dist && sha256sum "${APK_NAME}" > SHA256SUMS.txt)
+          APK_SHA256="$(sha256sum "dist/${APK_NAME}" | awk '{print $1}')"
+          echo "unsigned_apk_filename=${APK_NAME}" >> "${GITHUB_OUTPUT}"
+          echo "unsigned_apk_sha256=${APK_SHA256}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload unsigned release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-release-dist
+          path: |
+            dist/*.apk
+            dist/SHA256SUMS.txt
+          retention-days: 1
+
+  sign-apk:
+    needs: build-unsigned-apk
+    if: ${{ inputs.enable_signing == true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release-signing
+    permissions:
+      contents: read
+    outputs:
+      signed_apk_filename: ${{ steps.sign.outputs.signed_apk_filename }}
+      signed_apk_sha256: ${{ steps.sign.outputs.signed_apk_sha256 }}
+
+    steps:
+      # Isolated signing runner: NO repository checkout, NO Gradle, NO repo scripts.
+      - name: Download unsigned release artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: unsigned-release-dist
+          path: unsigned-dist
+
+      - name: Verify trusted ref, artifact checksum, and remote tag SHA before signing
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REF_FULL: ${{ github.ref }}
+          RELEASE_TAG: ${{ needs.build-unsigned-apk.outputs.verified_tag }}
+          VERIFIED_SHA: ${{ needs.build-unsigned-apk.outputs.verified_sha }}
+          UNSIGNED_APK_FILENAME: ${{ needs.build-unsigned-apk.outputs.unsigned_apk_filename }}
+          EXPECTED_APK_SHA256: ${{ needs.build-unsigned-apk.outputs.unsigned_apk_sha256 }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_FULL}" != "refs/heads/main" ]]; then
+            echo "ERROR: Signing is permitted only from protected refs/heads/main." >&2
+            exit 1
+          fi
+          (cd unsigned-dist && sha256sum -c SHA256SUMS.txt)
+          ACTUAL_SHA256="$(sha256sum "unsigned-dist/${UNSIGNED_APK_FILENAME}" | awk '{print $1}')"
+          if [[ "${ACTUAL_SHA256}" != "${EXPECTED_APK_SHA256}" ]]; then
+            echo "ERROR: Unsigned APK SHA-256 mismatch before signing." >&2
+            exit 1
+          fi
+          RESOLVED_SHA="$(python3 - <<'PY'
+          import json, os, sys, urllib.error, urllib.request
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["RELEASE_TAG"]
+          token = os.environ["GH_TOKEN"]
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+          }
+
+          def api_get(path):
+              req = urllib.request.Request(f"https://api.github.com/repos/{repo}/{path}", headers=headers)
+              try:
+                  with urllib.request.urlopen(req, timeout=20) as resp:
+                      return resp.status, json.loads(resp.read().decode("utf-8"))
+              except urllib.error.HTTPError as e:
+                  sys.stderr.write(f"ERROR: GitHub API {path} returned HTTP {e.code}\n")
+                  sys.exit(1)
+              except Exception as e:
+                  sys.stderr.write(f"ERROR: GitHub API {path} failed: {e}\n")
+                  sys.exit(1)
+
+          _, ref_data = api_get(f"git/ref/tags/{tag}")
+          obj = ref_data.get("object", {})
+          obj_type = obj.get("type")
+          obj_sha = obj.get("sha")
+          hops = 0
+          while obj_type == "tag":
+              hops += 1
+              if hops > 5:
+                  sys.stderr.write("ERROR: Excessive annotated tag indirection.\n")
+                  sys.exit(1)
+              _, tag_data = api_get(f"git/tags/{obj_sha}")
+              obj = tag_data.get("object", {})
+              obj_type = obj.get("type")
+              obj_sha = obj.get("sha")
+          if obj_type != "commit" or not obj_sha:
+              sys.stderr.write(f"ERROR: Tag {tag} did not resolve to a commit.\n")
+              sys.exit(1)
+          print(obj_sha)
+          PY
+          )"
+          if [[ "${RESOLVED_SHA}" != "${VERIFIED_SHA}" ]]; then
+            echo "ERROR: Remote tag ${RELEASE_TAG} changed before signing (${RESOLVED_SHA} != ${VERIFIED_SHA})." >&2
+            exit 1
+          fi
+
+      - name: Sign APK on isolated runner (fail closed if any secret is missing)
+        id: sign
+        env:
+          RELEASE_TAG: ${{ needs.build-unsigned-apk.outputs.verified_tag }}
+          UNSIGNED_APK_FILENAME: ${{ needs.build-unsigned-apk.outputs.unsigned_apk_filename }}
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          SIGNING_KEYSTORE_PASSWORD: ${{ secrets.SIGNING_KEYSTORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${SIGNING_KEYSTORE_BASE64}" || -z "${SIGNING_KEYSTORE_PASSWORD}" || -z "${SIGNING_KEY_ALIAS}" || -z "${SIGNING_KEY_PASSWORD}" ]]; then
+            echo "ERROR: enable_signing=true requires all 4 signing secrets in environment release-signing. Failing closed without fallback." >&2
+            exit 1
+          fi
+          mkdir -p signed-dist
+          KEYSTORE_FILE="$(mktemp)"
+          ALIGNED_APK="signed-dist/spinlog-${RELEASE_TAG}-aligned.apk"
+          SIGNED_APK_NAME="spinlog-${RELEASE_TAG}-release-signed.apk"
+          SIGNED_APK="signed-dist/${SIGNED_APK_NAME}"
+          trap 'rm -f "${KEYSTORE_FILE}" "${ALIGNED_APK}"' EXIT
+          printf '%s' "${SIGNING_KEYSTORE_BASE64}" | base64 -d > "${KEYSTORE_FILE}"
+          BUILD_TOOLS_DIR="$(ls -d "${ANDROID_HOME}/build-tools"/* | sort -V | tail -n 1)"
+          "${BUILD_TOOLS_DIR}/zipalign" -f -p 4 "unsigned-dist/${UNSIGNED_APK_FILENAME}" "${ALIGNED_APK}"
+          "${BUILD_TOOLS_DIR}/apksigner" sign \
+            --ks "${KEYSTORE_FILE}" \
+            --ks-pass "env:SIGNING_KEYSTORE_PASSWORD" \
+            --ks-key-alias "${SIGNING_KEY_ALIAS}" \
+            --key-pass "env:SIGNING_KEY_PASSWORD" \
+            --out "${SIGNED_APK}" \
+            "${ALIGNED_APK}"
+          "${BUILD_TOOLS_DIR}/apksigner" verify "${SIGNED_APK}"
+          rm -f "${ALIGNED_APK}"
+          (cd signed-dist && sha256sum "${SIGNED_APK_NAME}" > SHA256SUMS.txt)
+          SIGNED_SHA256="$(sha256sum "${SIGNED_APK}" | awk '{print $1}')"
+          echo "signed_apk_filename=${SIGNED_APK_NAME}" >> "${GITHUB_OUTPUT}"
+          echo "signed_apk_sha256=${SIGNED_SHA256}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload signed release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: signed-release-dist
+          path: |
+            signed-dist/*.apk
+            signed-dist/SHA256SUMS.txt
+          retention-days: 1
+
+  create-draft-release:
+    needs: [build-unsigned-apk, sign-apk]
+    if: ${{ always() && needs.build-unsigned-apk.result == 'success' && (inputs.enable_signing != true || needs.sign-apk.result == 'success') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+
+    steps:
+      # Fresh release runner: NO repository checkout, NO Gradle, NO signing secrets.
+      - name: Download unsigned artifact (when signing is disabled)
+        if: ${{ inputs.enable_signing != true }}
+        uses: actions/download-artifact@v4
+        with:
+          name: unsigned-release-dist
+          path: dist
+
+      - name: Download signed artifact (when signing is enabled)
+        if: ${{ inputs.enable_signing == true }}
+        uses: actions/download-artifact@v4
+        with:
+          name: signed-release-dist
+          path: dist
+
+      - name: Verify artifact SHA-256 checksums, re-verify live remote tag SHA, and check Release non-existence
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          TAG_NAME: ${{ needs.build-unsigned-apk.outputs.verified_tag }}
+          VERIFIED_SHA: ${{ needs.build-unsigned-apk.outputs.verified_sha }}
+          EXPECTED_INPUT_SHA: ${{ inputs.expected_commit_sha }}
+          APK_FILENAME: ${{ inputs.enable_signing == true && needs.sign-apk.outputs.signed_apk_filename || needs.build-unsigned-apk.outputs.unsigned_apk_filename }}
+          EXPECTED_APK_SHA256: ${{ inputs.enable_signing == true && needs.sign-apk.outputs.signed_apk_sha256 || needs.build-unsigned-apk.outputs.unsigned_apk_sha256 }}
+        run: |
+          set -euo pipefail
+          # 1. Verify artifact checksums inside Release job
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          ACTUAL_APK_SHA256="$(sha256sum "dist/${APK_FILENAME}" | awk '{print $1}')"
+          if [[ "${ACTUAL_APK_SHA256}" != "${EXPECTED_APK_SHA256}" ]]; then
+            echo "ERROR: Release artifact SHA-256 mismatch (${ACTUAL_APK_SHA256} != ${EXPECTED_APK_SHA256})." >&2
+            exit 1
+          fi
+
+          # 2. Re-verify live remote tag (resolving annotated tags to commit SHA) and check Release conflicts,
+          #    strictly distinguishing HTTP 404 (not found) from network/auth/API errors.
+          python3 - <<'PY'
+          import json, os, sys, urllib.error, urllib.request
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["TAG_NAME"]
+          verified_sha = os.environ["VERIFIED_SHA"]
+          expected_input_sha = os.environ["EXPECTED_INPUT_SHA"]
+          token = os.environ["GH_TOKEN"]
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+          }
+
+          def api_get(path, allow_404=False):
+              req = urllib.request.Request(f"https://api.github.com/repos/{repo}/{path}", headers=headers)
+              try:
+                  with urllib.request.urlopen(req, timeout=20) as resp:
+                      return resp.status, json.loads(resp.read().decode("utf-8"))
+              except urllib.error.HTTPError as e:
+                  if allow_404 and e.code == 404:
+                      return 404, None
+                  sys.stderr.write(f"ERROR: GitHub API {path} failed with HTTP {e.code} (not treated as missing).\n")
+                  sys.exit(1)
+              except Exception as e:
+                  sys.stderr.write(f"ERROR: GitHub API {path} network/request error: {e}\n")
+                  sys.exit(1)
+
+          # Re-fetch live tag ref and dereference annotated tags
+          _, ref_data = api_get(f"git/ref/tags/{tag}")
+          obj = ref_data.get("object", {})
+          obj_type = obj.get("type")
+          obj_sha = obj.get("sha")
+          hops = 0
+          while obj_type == "tag":
+              hops += 1
+              if hops > 5:
+                  sys.stderr.write("ERROR: Excessive annotated tag indirection.\n")
+                  sys.exit(1)
+              _, tag_data = api_get(f"git/tags/{obj_sha}")
+              obj = tag_data.get("object", {})
+              obj_type = obj.get("type")
+              obj_sha = obj.get("sha")
+          if obj_type != "commit" or not obj_sha:
+              sys.stderr.write(f"ERROR: Live tag {tag} did not resolve to a commit (type={obj_type}).\n")
+              sys.exit(1)
+          if obj_sha != verified_sha or obj_sha != expected_input_sha:
+              sys.stderr.write(
+                  f"ERROR: Live remote tag {tag} SHA mismatch (live={obj_sha}, verified={verified_sha}, input={expected_input_sha}).\n"
+              )
+              sys.exit(1)
+
+          # Check published release by tag: ONLY HTTP 404 means absent; HTTP 200 means conflict; other codes fail closed
+          status, _ = api_get(f"releases/tags/{tag}", allow_404=True)
+          if status == 200:
+              sys.stderr.write(f"ERROR: Published Release already exists for tag {tag}.\n")
+              sys.exit(1)
+          if status != 404:
+              sys.stderr.write(f"ERROR: Unexpected HTTP {status} checking published Release for {tag}.\n")
+              sys.exit(1)
+
+          # Also check all releases (including Draft Releases) to prevent duplicate drafts for the same tag
+          page = 1
+          while True:
+              r_status, releases = api_get(f"releases?per_page=100&page={page}")
+              if r_status != 200 or not isinstance(releases, list):
+                  sys.stderr.write(f"ERROR: Failed to list releases on page {page}.\n")
+                  sys.exit(1)
+              for rel in releases:
+                  if rel.get("tag_name") == tag:
+                      sys.stderr.write(f"ERROR: Existing Release (draft={rel.get('draft')}) already exists for tag {tag}.\n")
+                      sys.exit(1)
+              if len(releases) < 100:
+                  break
+              page += 1
+          PY
+
+      - name: Create Draft GitHub Release on existing verified tag only
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          TAG_NAME: ${{ needs.build-unsigned-apk.outputs.verified_tag }}
+          VERIFIED_SHA: ${{ needs.build-unsigned-apk.outputs.verified_sha }}
+          APK_FILENAME: ${{ inputs.enable_signing == true && needs.sign-apk.outputs.signed_apk_filename || needs.build-unsigned-apk.outputs.unsigned_apk_filename }}
+          ENABLE_SIGNING: ${{ inputs.enable_signing }}
+        run: |
+          set -euo pipefail
+          if [[ "${ENABLE_SIGNING}" == "true" ]]; then
+            SIGNING_NOTE="Signed release APK (explicitly enabled via workflow_dispatch in protected environment release-signing)."
+          else
+            SIGNING_NOTE="Unsigned release APK (signing disabled by default). NOTE: Unsigned APKs cannot be installed normally on standard Android devices without signing."
+          fi
+          gh release create "${TAG_NAME}" \
+            "dist/${APK_FILENAME}" \
+            "dist/SHA256SUMS.txt" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --draft \
+            --verify-tag \
+            --title "SpinLog ${TAG_NAME}" \
+            --notes "Draft release for verified tag ${TAG_NAME} (commit ${VERIFIED_SHA}). ${SIGNING_NOTE} Verify SHA256SUMS.txt before manual approval and publishing."

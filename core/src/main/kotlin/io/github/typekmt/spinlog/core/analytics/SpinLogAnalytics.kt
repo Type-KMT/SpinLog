@@ -19,6 +19,12 @@ import io.github.typekmt.spinlog.core.model.PeriodSelection
 import io.github.typekmt.spinlog.core.model.RankedItem
 import io.github.typekmt.spinlog.core.model.SummaryStats
 import io.github.typekmt.spinlog.core.model.YearlyBucket
+import io.github.typekmt.spinlog.core.model.HourlyBucket
+import io.github.typekmt.spinlog.core.model.ListeningInsightsReport
+import io.github.typekmt.spinlog.core.model.LowSkipFavoriteItem
+import io.github.typekmt.spinlog.core.model.RediscoveryItem
+import io.github.typekmt.spinlog.core.model.WeekdayHourCell
+import java.time.temporal.ChronoUnit
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -574,5 +580,225 @@ object SpinLogAnalytics {
                     .thenByDescending { it.playCount }
                     .thenBy { it.deviceFamily.name }
             )
+    }
+
+    /**
+     * Computes Phase 4 listening insights:
+     * - 24-hour Listening Clock & 7x24 Weekday x Hour Heatmap (anchored to [baseFilter.zoneId]).
+     * - Rediscovery tracks (anchored to [archiveLatestEpochMs] across the media/duration-filtered
+     *   full archive so past favorites unplayed for >= [rediscoveryGapDays] surface deterministically).
+     * - Low-skip favorites within the selected period & filter scope, counting ONLY records with
+     *   known skip status (`skipped != null`).
+     */
+    fun computeInsights(
+        records: List<NormalizedPlaybackRecord>,
+        baseFilter: AnalyticsFilter = AnalyticsFilter(),
+        periodSelection: PeriodSelection = PeriodSelection.AllTime,
+        rediscoveryLimit: Int = 10,
+        lowSkipLimit: Int = 10,
+        rediscoveryGapDays: Int = 90,
+        minPlaysForRediscovery: Int = 3,
+        minPlaysForLowSkip: Int = 5
+    ): ListeningInsightsReport {
+        val scope = resolveArchiveScope(records, baseFilter, periodSelection)
+        val scoped = scope.scopedRecords
+        val zoneId = scope.effectiveFilter.zoneId
+
+        val hourCounts = IntArray(24)
+        val hourMs = LongArray(24)
+        val matrixCounts = Array(7) { IntArray(24) }
+        val matrixMs = Array(7) { LongArray(24) }
+        val weekdayMs = LongArray(7)
+        val weekdayCounts = IntArray(7)
+
+        var totalScopedMs = 0L
+        var nightOwlMs = 0L
+        var morningMs = 0L
+
+        for (r in scoped) {
+            val zdt = Instant.ofEpochMilli(r.playedAtEpochMs).atZone(zoneId)
+            val h = zdt.hour
+            val dayIdx = zdt.dayOfWeek.value - 1 // 0=Mon .. 6=Sun
+            val ms = r.msPlayed.coerceAtLeast(0L)
+
+            hourCounts[h]++
+            hourMs[h] += ms
+            matrixCounts[dayIdx][h]++
+            matrixMs[dayIdx][h] += ms
+            weekdayCounts[dayIdx]++
+            weekdayMs[dayIdx] += ms
+
+            totalScopedMs += ms
+            if (h >= 22 || h <= 4) {
+                nightOwlMs += ms
+            }
+            if (h in 5..11) {
+                morningMs += ms
+            }
+        }
+
+        val hourlyBuckets = (0..23).map { h ->
+            HourlyBucket(hour = h, playCount = hourCounts[h], totalMsPlayed = hourMs[h])
+        }
+        val peakHour = hourlyBuckets
+            .filter { it.playCount > 0 }
+            .maxWithOrNull(
+                compareBy<HourlyBucket> { it.totalMsPlayed }
+                    .thenBy { it.playCount }
+                    .thenByDescending { it.hour }
+            )?.hour
+
+        val weekdayHourMatrix = ArrayList<WeekdayHourCell>(7 * 24)
+        var maxCellMs = 0L
+        for (dayIdx in 0..6) {
+            for (h in 0..23) {
+                val cellMs = matrixMs[dayIdx][h]
+                if (cellMs > maxCellMs) maxCellMs = cellMs
+                weekdayHourMatrix.add(
+                    WeekdayHourCell(
+                        dayOfWeekIso = dayIdx + 1,
+                        hour = h,
+                        playCount = matrixCounts[dayIdx][h],
+                        totalMsPlayed = cellMs
+                    )
+                )
+            }
+        }
+
+        val peakWeekdayIso = (0..6)
+            .filter { weekdayCounts[it] > 0 }
+            .maxWithOrNull(
+                compareBy<Int> { weekdayMs[it] }
+                    .thenBy { weekdayCounts[it] }
+                    .thenByDescending { it }
+            )?.let { it + 1 }
+
+        val nightOwlShare = if (totalScopedMs > 0L) nightOwlMs.toDouble() / totalScopedMs.toDouble() else null
+        val morningShare = if (totalScopedMs > 0L) morningMs.toDouble() / totalScopedMs.toDouble() else null
+
+        // Rediscovery tracks:
+        // - Candidate favorites are selected from the full media/duration-filtered archive.
+        // - Last played timestamp is computed from ALL plays of matching media types (including short plays)
+        //   so a recent brief play correctly disqualifies a track from being marked unplayed for >= gapDays.
+        val safeGapDays = rediscoveryGapDays.coerceAtLeast(1)
+        val safeMinRediscoveryPlays = minPlaysForRediscovery.coerceAtLeast(1)
+        val archiveLatest = scope.archiveLatestEpochMs
+        val rediscoveryTracks = if (archiveLatest == null) {
+            emptyList()
+        } else {
+            val fullArchiveFilter = baseFilter.copy(startEpochMs = null, endEpochMs = null)
+            val archiveFiltered = filterRecords(records, fullArchiveFilter)
+            val fullArchiveMediaAllDurationsFilter = baseFilter.copy(
+                minMsPlayed = 0L,
+                startEpochMs = null,
+                endEpochMs = null
+            )
+            val lastPlayedAcrossAllDurations = HashMap<String, Long>()
+            for (r in filterRecords(records, fullArchiveMediaAllDurationsFilter)) {
+                val key = r.stableItemKey
+                val prev = lastPlayedAcrossAllDurations[key]
+                if (prev == null || r.playedAtEpochMs > prev) {
+                    lastPlayedAcrossAllDurations[key] = r.playedAtEpochMs
+                }
+            }
+
+            val latestDate = Instant.ofEpochMilli(archiveLatest).atZone(zoneId).toLocalDate()
+            val cutoffEpochMs = Instant.ofEpochMilli(archiveLatest)
+                .atZone(zoneId)
+                .minusDays(safeGapDays.toLong())
+                .toInstant()
+                .toEpochMilli()
+
+            archiveFiltered.groupBy { it.stableItemKey }
+                .mapNotNull { (key, group) ->
+                    if (group.size < safeMinRediscoveryPlays) return@mapNotNull null
+                    val lastPlayed = lastPlayedAcrossAllDurations[key] ?: group.maxOf { it.playedAtEpochMs }
+                    if (lastPlayed > cutoffEpochMs) return@mapNotNull null
+                    val lastDate = Instant.ofEpochMilli(lastPlayed).atZone(zoneId).toLocalDate()
+                    val daysSince = ChronoUnit.DAYS.between(lastDate, latestDate).toInt().coerceAtLeast(safeGapDays)
+                    val sample = group.first()
+                    val uri = group.firstNotNullOfOrNull {
+                        AnalyticsKeyCodec.normalizeUri(it.spotifyTrackUri)
+                            ?: AnalyticsKeyCodec.normalizeUri(it.spotifyEpisodeUri)
+                            ?: AnalyticsKeyCodec.normalizeUri(it.audiobookUri)
+                    }
+                    RediscoveryItem(
+                        key = key,
+                        title = sample.displayTitle,
+                        subtitle = sample.displayCreator,
+                        spotifyUri = uri,
+                        playCount = group.size,
+                        totalMsPlayed = group.sumOf { it.msPlayed },
+                        lastPlayedEpochMs = lastPlayed,
+                        daysSinceLastPlay = daysSince
+                    )
+                }
+                .sortedWith(
+                    compareByDescending<RediscoveryItem> { it.totalMsPlayed }
+                        .thenByDescending { it.playCount }
+                        .thenBy { it.title.lowercase(Locale.ROOT) }
+                        .thenBy { it.key }
+                )
+                .take(rediscoveryLimit.coerceAtLeast(1))
+        }
+
+        // Low-skip favorites: evaluated within selected period and media filters WITHOUT minMsPlayed
+        // so short skips are counted accurately, using ONLY known skip flags (`skipped != null`).
+        val safeMinLowSkip = minPlaysForLowSkip.coerceAtLeast(1)
+        val lowSkipFilter = scope.effectiveFilter.copy(minMsPlayed = 0L)
+        val lowSkipScoped = filterRecords(records, lowSkipFilter)
+        val lowSkipFavorites = lowSkipScoped.groupBy { it.stableItemKey }
+            .mapNotNull { (key, group) ->
+                var knownSkips = 0
+                var skips = 0
+                for (r in group) {
+                    if (r.skipped != null) {
+                        knownSkips++
+                        if (r.skipped) skips++
+                    }
+                }
+                if (knownSkips < safeMinLowSkip) return@mapNotNull null
+                val sample = group.first()
+                val uri = group.firstNotNullOfOrNull {
+                    AnalyticsKeyCodec.normalizeUri(it.spotifyTrackUri)
+                        ?: AnalyticsKeyCodec.normalizeUri(it.spotifyEpisodeUri)
+                        ?: AnalyticsKeyCodec.normalizeUri(it.audiobookUri)
+                }
+                LowSkipFavoriteItem(
+                    key = key,
+                    title = sample.displayTitle,
+                    subtitle = sample.displayCreator,
+                    spotifyUri = uri,
+                    playCount = group.size,
+                    knownSkipCount = knownSkips,
+                    skipCount = skips,
+                    totalMsPlayed = group.sumOf { it.msPlayed }
+                )
+            }
+            .sortedWith(
+                compareBy<LowSkipFavoriteItem> { it.skipRate }
+                    .thenByDescending { it.totalMsPlayed }
+                    .thenByDescending { it.playCount }
+                    .thenBy { it.title.lowercase(Locale.ROOT) }
+                    .thenBy { it.key }
+            )
+            .take(lowSkipLimit.coerceAtLeast(1))
+
+        return ListeningInsightsReport(
+            periodSelection = scope.effectiveSelection,
+            effectiveFilter = scope.effectiveFilter,
+            archiveLatestEpochMs = archiveLatest,
+            hourlyBuckets = hourlyBuckets,
+            peakHour = peakHour,
+            nightOwlShare = nightOwlShare,
+            morningShare = morningShare,
+            weekdayHourMatrix = weekdayHourMatrix,
+            peakWeekdayIso = peakWeekdayIso,
+            maxHeatmapCellMsPlayed = maxCellMs,
+            rediscoveryGapDays = safeGapDays,
+            rediscoveryTracks = rediscoveryTracks,
+            minPlaysForLowSkip = safeMinLowSkip,
+            lowSkipFavorites = lowSkipFavorites
+        )
     }
 }

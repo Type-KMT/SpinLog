@@ -1,6 +1,7 @@
 package io.github.typekmt.spinlog.ui
 
 import android.app.Application
+import android.net.Uri
 import android.graphics.Bitmap
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
@@ -37,6 +38,8 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.OutputStream
 import java.nio.charset.StandardCharsets
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
@@ -669,5 +672,213 @@ class MainViewModelRoomTest {
                 prefs.resetToDefaults()
                 cacheDir.deleteRecursively()
             }
+        }
+
+    @Test
+    fun viewModel_computesPhase4Insights_andExportsWrappedPngLocally() = runBlocking(Dispatchers.Default) {
+        val json = """
+            [
+              {"ts":"2025-01-01T14:00:00Z","platform":"android","ms_played":200000,"master_metadata_track_name":"Old Favorite","master_metadata_album_artist_name":"Artist P4","master_metadata_album_album_name":"Album P4","spotify_track_uri":"spotify:track:p4old11111111111111111","skipped":false},
+              {"ts":"2025-01-02T14:00:00Z","platform":"android","ms_played":200000,"master_metadata_track_name":"Old Favorite","master_metadata_album_artist_name":"Artist P4","master_metadata_album_album_name":"Album P4","spotify_track_uri":"spotify:track:p4old11111111111111111","skipped":false},
+              {"ts":"2025-01-03T14:00:00Z","platform":"android","ms_played":200000,"master_metadata_track_name":"Old Favorite","master_metadata_album_artist_name":"Artist P4","master_metadata_album_album_name":"Album P4","spotify_track_uri":"spotify:track:p4old11111111111111111","skipped":false},
+              {"ts":"2025-01-04T14:00:00Z","platform":"android","ms_played":200000,"master_metadata_track_name":"Old Favorite","master_metadata_album_artist_name":"Artist P4","master_metadata_album_album_name":"Album P4","spotify_track_uri":"spotify:track:p4old11111111111111111","skipped":false},
+              {"ts":"2025-01-05T14:00:00Z","platform":"android","ms_played":200000,"master_metadata_track_name":"Old Favorite","master_metadata_album_artist_name":"Artist P4","master_metadata_album_album_name":"Album P4","spotify_track_uri":"spotify:track:p4old11111111111111111","skipped":false},
+              {"ts":"2025-10-01T14:00:00Z","platform":"android","ms_played":180000,"master_metadata_track_name":"Recent Anchor","master_metadata_album_artist_name":"Artist P4","master_metadata_album_album_name":"Album P4","spotify_track_uri":"spotify:track:p4new11111111111111111","skipped":false}
+            ]
+        """.trimIndent()
+        val zipBytes = buildZip(
+            mapOf("Spotify Extended Streaming History/Streaming_History_Audio_2025_0.json" to json.toByteArray(StandardCharsets.UTF_8))
+        )
+        repository.importFromStream(ByteArrayInputStream(zipBytes), "phase4_vm.zip", isZip = true)
+
+        val state = withTimeout(5_000L) {
+            viewModel.uiState.first { it.hasAnyRecords && it.insights != null }
+        }
+        val insights = state.insights!!
+        assertEquals(24, insights.hourlyBuckets.size)
+        assertEquals(168, insights.weekdayHourMatrix.size)
+        assertNotNull(insights.peakHour)
+        assertNotNull(insights.peakWeekdayIso)
+        assertEquals("Old Favorite", insights.rediscoveryTracks.single().title)
+        assertEquals("Old Favorite", insights.lowSkipFavorites.single().title)
+        assertEquals(0.0, insights.lowSkipFavorites.single().skipRate, 1e-6)
+
+        val out = ByteArrayOutputStream()
+        assertTrue(viewModel.exportWrappedPngToStream(out))
+        val exportedBytes = out.toByteArray()
+        assertTrue(exportedBytes.size > 100)
+        assertEquals(0x89.toByte(), exportedBytes[0])
+
+        val afterExport = withTimeout(5_000L) {
+            viewModel.uiState.first { it.wrappedExportMessage != null }
+        }
+        assertNull(afterExport.wrappedExportError)
+        assertNotNull(afterExport.wrappedExportMessage)
+    }
+
+    @Test
+    fun rediscoveryDeepDive_opensWithAllTimeOverride_andRestoresOriginalPeriodOnBack() = runBlocking(Dispatchers.Default) {
+        val json = """
+            [
+              {"ts":"2025-01-01T14:00:00Z","platform":"android","ms_played":200000,"master_metadata_track_name":"Old Gem","master_metadata_album_artist_name":"Artist R","master_metadata_album_album_name":"Album R","spotify_track_uri":"spotify:track:oldgem222222222222222","skipped":false},
+              {"ts":"2025-01-02T14:00:00Z","platform":"android","ms_played":200000,"master_metadata_track_name":"Old Gem","master_metadata_album_artist_name":"Artist R","master_metadata_album_album_name":"Album R","spotify_track_uri":"spotify:track:oldgem222222222222222","skipped":false},
+              {"ts":"2025-01-03T14:00:00Z","platform":"android","ms_played":200000,"master_metadata_track_name":"Old Gem","master_metadata_album_artist_name":"Artist R","master_metadata_album_album_name":"Album R","spotify_track_uri":"spotify:track:oldgem222222222222222","skipped":false},
+              {"ts":"2025-01-04T14:00:00Z","platform":"android","ms_played":200000,"master_metadata_track_name":"Old Gem","master_metadata_album_artist_name":"Artist R","master_metadata_album_album_name":"Album R","spotify_track_uri":"spotify:track:oldgem222222222222222","skipped":false},
+              {"ts":"2025-10-01T14:00:00Z","platform":"android","ms_played":180000,"master_metadata_track_name":"Recent Anchor","master_metadata_album_artist_name":"Artist R","master_metadata_album_album_name":"Album R","spotify_track_uri":"spotify:track:anc222222222222222222","skipped":false}
+            ]
+        """.trimIndent()
+        val zipBytes = buildZip(
+            mapOf("Spotify Extended Streaming History/Streaming_History_Audio_2025_0.json" to json.toByteArray(StandardCharsets.UTF_8))
+        )
+        repository.importFromStream(ByteArrayInputStream(zipBytes), "rediscovery_nav.zip", isZip = true)
+
+        viewModel.selectPeriod(PeriodSelection.Last30Days)
+        val scopedState = withTimeout(5_000L) {
+            viewModel.uiState.first {
+                it.periodSelection == PeriodSelection.Last30Days &&
+                    it.insights?.rediscoveryTracks?.isNotEmpty() == true
+            }
+        }
+        val candidate = scopedState.insights!!.rediscoveryTracks.single()
+        assertEquals("Old Gem", candidate.title)
+
+        // Open DeepDive from Rediscovery with explicit AllTime override
+        viewModel.openDeepDive(
+            DeepDiveTarget.Track(
+                itemKey = candidate.key,
+                displayTitle = candidate.title,
+                displaySubtitle = candidate.subtitle
+            ),
+            periodOverride = PeriodSelection.AllTime
+        )
+        val diveState = withTimeout(5_000L) {
+            viewModel.uiState.first { it.deepDiveReport?.target?.displayTitle == "Old Gem" }
+        }
+        assertEquals(PeriodSelection.AllTime, diveState.deepDiveReport!!.periodSelection)
+        assertEquals(4, diveState.deepDiveReport!!.summary.totalPlays)
+
+        // Navigating back restores original Last30Days period without losing selection
+        viewModel.navigateBackFromDeepDive()
+        val backState = withTimeout(5_000L) {
+            viewModel.uiState.first { it.deepDiveReport == null }
+        }
+        assertEquals(PeriodSelection.Last30Days, backState.periodSelection)
+    }
+
+    @Test
+    fun wrappedExport_handlesOpenRenderWriteCloseCancelErrors_andExclusionWithImportAndClear() =
+        runBlocking(Dispatchers.Default) {
+            val json = """
+                [
+                  {"ts":"2025-10-01T14:00:00Z","platform":"android","ms_played":200000,"master_metadata_track_name":"Export Song","master_metadata_album_artist_name":"Artist E","master_metadata_album_album_name":"Album E","spotify_track_uri":"spotify:track:exp111111111111111111","skipped":false}
+                ]
+            """.trimIndent()
+            val zipBytes = buildZip(
+                mapOf("Spotify Extended Streaming History/Streaming_History_Audio_2025_0.json" to json.toByteArray(StandardCharsets.UTF_8))
+            )
+            repository.importFromStream(ByteArrayInputStream(zipBytes), "export_errors.zip", isZip = true)
+
+            val fakeUri = Uri.parse("content://spinlog.test/wrapped.png")
+
+            // 1. Open failure (returns null) -> error shown, no success message
+            val vmOpenFail = MainViewModel(
+                application = application,
+                repository = repository,
+                wrappedStreamOpener = { null }
+            )
+            withTimeout(5_000L) { vmOpenFail.uiState.first { it.hasAnyRecords && it.summary != null } }
+            vmOpenFail.exportWrappedImageJob(fakeUri)?.join()
+            val openFailState = withTimeout(5_000L) { vmOpenFail.uiState.first { it.wrappedExportError != null } }
+            assertNull(openFailState.wrappedExportMessage)
+            assertFalse(openFailState.isExportingWrapped)
+
+            // 2. Render failure -> opener never called, error shown
+            val openerInvoked = AtomicBoolean(false)
+            val vmRenderFail = MainViewModel(
+                application = application,
+                repository = repository,
+                wrappedStreamOpener = {
+                    openerInvoked.set(true)
+                    ByteArrayOutputStream()
+                },
+                wrappedPngRenderer = { throw IllegalStateException("Render failed") }
+            )
+            withTimeout(5_000L) { vmRenderFail.uiState.first { it.hasAnyRecords && it.summary != null } }
+            vmRenderFail.exportWrappedImageJob(fakeUri)?.join()
+            val renderFailState = withTimeout(5_000L) { vmRenderFail.uiState.first { it.wrappedExportError != null } }
+            assertFalse("Stream opener must not be called when rendering fails", openerInvoked.get())
+            assertNull(renderFailState.wrappedExportMessage)
+
+            // 3. Write / close failure -> stream closed, partial-file warning shown, no success
+            val streamClosedOnWriteErr = AtomicBoolean(false)
+            val vmWriteFail = MainViewModel(
+                application = application,
+                repository = repository,
+                wrappedStreamOpener = {
+                    object : OutputStream() {
+                        override fun write(b: Int) {
+                            throw IOException("Disk full")
+                        }
+                        override fun write(b: ByteArray, off: Int, len: Int) {
+                            throw IOException("Disk full")
+                        }
+                        override fun close() {
+                            streamClosedOnWriteErr.set(true)
+                        }
+                    }
+                }
+            )
+            withTimeout(5_000L) { vmWriteFail.uiState.first { it.hasAnyRecords && it.summary != null } }
+            vmWriteFail.exportWrappedImageJob(fakeUri)?.join()
+            val writeFailState = withTimeout(5_000L) { vmWriteFail.uiState.first { it.wrappedExportError != null } }
+            assertTrue("OutputStream must be closed on write error", streamClosedOnWriteErr.get())
+            assertNull(writeFailState.wrappedExportMessage)
+            assertTrue(writeFailState.wrappedExportError!!.contains("不完全なファイル"))
+
+            // 4. Exclusion: while export is in-flight, duplicate export, import, and clearAllData are blocked;
+            //    and clearAllData after export clears prior export message so it never resurrects.
+            val enteredRender = CountDownLatch(1)
+            val releaseRender = CountDownLatch(1)
+            val vmRace = MainViewModel(
+                application = application,
+                repository = repository,
+                wrappedStreamOpener = { ByteArrayOutputStream() },
+                wrappedPngRenderer = { data ->
+                    enteredRender.countDown()
+                    assertTrue(releaseRender.await(5, TimeUnit.SECONDS))
+                    io.github.typekmt.spinlog.ui.export.WrappedImageRenderer.renderWrappedPng(data)
+                }
+            )
+            withTimeout(5_000L) { vmRace.uiState.first { it.hasAnyRecords && it.summary != null } }
+            val exportJob = vmRace.exportWrappedImageJob(fakeUri)
+            assertNotNull(exportJob)
+            assertTrue(enteredRender.await(5, TimeUnit.SECONDS))
+
+            val exportingState = withTimeout(5_000L) { vmRace.uiState.first { it.isExportingWrapped } }
+            assertTrue("isBusy must include isExportingWrapped", exportingState.isBusy)
+
+            // Duplicate export, importFile, and clearAllData must be blocked while exporting
+            assertNull(vmRace.exportWrappedImageJob(fakeUri))
+            vmRace.importFile(fakeUri)
+            vmRace.clearAllData()
+            assertFalse(vmRace.uiState.value.isImporting)
+            assertFalse(vmRace.uiState.value.isClearing)
+            assertTrue(vmRace.uiState.value.hasAnyRecords)
+
+            // Release export and verify completion message appears
+            releaseRender.countDown()
+            exportJob!!.join()
+            val doneState = withTimeout(5_000L) {
+                vmRace.uiState.first { !it.isExportingWrapped && it.wrappedExportMessage != null }
+            }
+            assertNotNull(doneState.wrappedExportMessage)
+
+            // Now clearAllData succeeds and clears prior export notification permanently
+            vmRace.clearAllData()
+            val clearedState = withTimeout(5_000L) {
+                vmRace.uiState.first { !it.isClearing && !it.hasAnyRecords }
+            }
+            assertNull("Past export message must be cleared after clearAllData", clearedState.wrappedExportMessage)
+            assertNull(clearedState.wrappedExportError)
         }
 }
