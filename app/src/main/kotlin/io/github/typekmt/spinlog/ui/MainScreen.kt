@@ -1,6 +1,7 @@
 package io.github.typekmt.spinlog.ui
 
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -16,6 +17,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.BarChart
 import androidx.compose.material.icons.rounded.Dashboard
 import androidx.compose.material.icons.rounded.Leaderboard
@@ -28,6 +31,8 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Switch
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -51,9 +56,12 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.github.typekmt.spinlog.core.model.DeepDiveTarget
 import io.github.typekmt.spinlog.core.model.RankingCategory
 import io.github.typekmt.spinlog.core.model.RankingSortMetric
+import io.github.typekmt.spinlog.ui.components.DeepDiveContent
 import io.github.typekmt.spinlog.ui.components.DeviceBreakdownCard
+import io.github.typekmt.spinlog.ui.components.TimelineTabContent
 import io.github.typekmt.spinlog.ui.components.FilterChipRow
 import io.github.typekmt.spinlog.ui.components.HeroSummaryCard
 import io.github.typekmt.spinlog.ui.components.MetricStatGrid
@@ -72,6 +80,7 @@ private enum class MainTab(val label: String, val icon: ImageVector) {
     OVERVIEW("ホーム", Icons.Rounded.Dashboard),
     TRENDS("推移", Icons.Rounded.BarChart),
     RANKINGS("ランキング", Icons.Rounded.Leaderboard),
+    TIMELINE("履歴", Icons.Rounded.History),
     DATA("データ", Icons.Rounded.Storage)
 }
 
@@ -114,36 +123,68 @@ fun MainScreen(viewModel: MainViewModel) {
         )
     }
 
+    val activeDeepDive = state.deepDiveReport
+    BackHandler(enabled = state.deepDiveTarget != null) {
+        viewModel.navigateBackFromDeepDive()
+    }
+
+    val privacyBadgeText = when {
+        state.privacySettings.offlineOnlyMode -> "Offline"
+        state.privacySettings.canFetchExternalArtwork -> "oEmbed ON"
+        else -> "Local"
+    }
+
     Scaffold(
         topBar = {
-            TopAppBar(
-                title = {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
+            if (activeDeepDive != null) {
+                TopAppBar(
+                    title = {
                         Text(
-                            text = "SpinLog",
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Black
+                            text = activeDeepDive.target.displayTitle,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1
                         )
-                        Surface(
-                            shape = RoundedCornerShape(50),
-                            color = MaterialTheme.colorScheme.secondaryContainer
-                        ) {
-                            Text(
-                                text = "Local",
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                    },
+                    navigationIcon = {
+                        IconButton(onClick = viewModel::navigateBackFromDeepDive) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                contentDescription = "戻る"
                             )
                         }
                     }
-                }
-            )
+                )
+            } else {
+                TopAppBar(
+                    title = {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "SpinLog",
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.Black
+                            )
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = MaterialTheme.colorScheme.secondaryContainer
+                            ) {
+                                Text(
+                                    text = privacyBadgeText,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                            }
+                        }
+                    }
+                )
+            }
         },
         bottomBar = {
-            if (showTabs) {
+            if (showTabs && activeDeepDive == null) {
                 NavigationBar {
                     MainTab.entries.forEach { tab ->
                         NavigationBarItem(
@@ -157,7 +198,21 @@ fun MainScreen(viewModel: MainViewModel) {
             }
         }
     ) { innerPadding ->
-        if (!showTabs) {
+        if (activeDeepDive != null) {
+            DeepDiveContent(
+                report = activeDeepDive,
+                archiveEarliestEpochMs = state.archiveEarliestEpochMs,
+                archiveLatestEpochMs = state.archiveLatestEpochMs,
+                sortMetric = state.rankingSortMetric,
+                privacySettings = state.privacySettings,
+                artworkState = state.deepDiveArtwork,
+                onRequestArtwork = viewModel::requestArtworkForUri,
+                onOpenDeepDive = viewModel::openDeepDive,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+            )
+        } else if (!showTabs) {
             EmptyOnboardingContent(
                 state = state,
                 isBusy = isBusy,
@@ -229,11 +284,41 @@ fun MainScreen(viewModel: MainViewModel) {
                         )
                     }
                 }
+                MainTab.TIMELINE -> {
+                    if (!state.hasAnyRecords) {
+                        NoRecordsWithBatchesCard(
+                            onOpenData = { selectedTab = MainTab.DATA },
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(innerPadding)
+                        )
+                    } else {
+                        TimelineTabContent(
+                            state = state,
+                            onSelectPeriod = viewModel::selectPeriod,
+                            onToggle30s = viewModel::toggleMinDuration30s,
+                            onTogglePodcasts = viewModel::toggleIncludePodcasts,
+                            onToggleVideos = viewModel::toggleIncludeVideoTracks,
+                            onSearchChange = viewModel::updateTimelineSearch,
+                            onSelectDevice = viewModel::selectTimelineDevice,
+                            onToggleOnlySkipped = viewModel::toggleTimelineOnlySkipped,
+                            onToggleSortNewestFirst = viewModel::toggleTimelineSortNewestFirst,
+                            onLoadMore = viewModel::loadMoreTimeline,
+                            onOpenDeepDive = viewModel::openDeepDive,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(innerPadding)
+                        )
+                    }
+                }
                 MainTab.DATA -> DataTabContent(
                     state = state,
                     isBusy = isBusy,
                     onImportClick = launchFilePicker,
                     onResetRequest = { showResetDialog = true },
+                    onToggleOfflineOnly = viewModel::setOfflineOnlyMode,
+                    onToggleOEmbedOptIn = viewModel::setOEmbedArtworkOptIn,
+                    onClearArtworkCache = viewModel::clearArtworkCache,
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(innerPadding)
@@ -485,7 +570,15 @@ private fun OverviewTabContent(
                     rank = idx + 1,
                     item = item,
                     maxMetricValue = maxVal,
-                    sortMetric = state.rankingSortMetric
+                    sortMetric = state.rankingSortMetric,
+                    onClick = {
+                        viewModel.openDeepDive(
+                            DeepDiveTarget.Artist(
+                                creatorKey = item.key,
+                                displayTitle = item.title
+                            )
+                        )
+                    }
                 )
             }
         }
@@ -729,7 +822,26 @@ private fun RankingsTabContent(
                     rank = idx + 1,
                     item = item,
                     maxMetricValue = maxMetric,
-                    sortMetric = state.rankingSortMetric
+                    sortMetric = state.rankingSortMetric,
+                    onClick = {
+                        val target = when (state.rankingCategory) {
+                            RankingCategory.ARTISTS -> DeepDiveTarget.Artist(
+                                creatorKey = item.key,
+                                displayTitle = item.title
+                            )
+                            RankingCategory.TRACKS -> DeepDiveTarget.Track(
+                                itemKey = item.key,
+                                displayTitle = item.title,
+                                displaySubtitle = item.subtitle
+                            )
+                            RankingCategory.ALBUMS -> DeepDiveTarget.Album(
+                                albumKey = item.key,
+                                displayTitle = item.title,
+                                displaySubtitle = item.subtitle
+                            )
+                        }
+                        viewModel.openDeepDive(target)
+                    }
                 )
             }
         }
@@ -744,6 +856,9 @@ private fun DataTabContent(
     isBusy: Boolean,
     onImportClick: () -> Unit,
     onResetRequest: () -> Unit,
+    onToggleOfflineOnly: (Boolean) -> Unit,
+    onToggleOEmbedOptIn: (Boolean) -> Unit,
+    onClearArtworkCache: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     LazyColumn(
@@ -788,6 +903,97 @@ private fun DataTabContent(
                             ) {
                                 Text("初期化")
                             }
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = MaterialTheme.shapes.extraLarge,
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                )
+            ) {
+                Column(
+                    modifier = Modifier.padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text(
+                        text = "プライバシー・外部通信設定",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    Text(
+                        text = "初期状態はオフライン専用（外部通信ゼロ）です。アートワーク表示はオプトインを有効にし、オフライン専用モードをOFFにした場合のみ公開Spotify URLでオンデマンド取得し、端末内にキャッシュします。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "オフライン専用モード",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "ONの間は外部への通信を一切行いません",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = state.privacySettings.offlineOnlyMode,
+                            onCheckedChange = onToggleOfflineOnly
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Spotify oEmbed アートワーク取得（オプトイン）",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = if (state.privacySettings.offlineOnlyMode) {
+                                    "オフライン専用モードがONのため新規取得は停止中です"
+                                } else {
+                                    "詳細画面表示時に公開Spotify URIのみ送信してサムネイルをキャッシュします"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = state.privacySettings.oEmbedArtworkOptIn,
+                            onCheckedChange = onToggleOEmbedOptIn
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "ローカルキャッシュ: ${state.artworkCacheCount} 件",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        OutlinedButton(
+                            enabled = state.artworkCacheCount > 0 && !isBusy,
+                            onClick = onClearArtworkCache,
+                            shape = RoundedCornerShape(50)
+                        ) {
+                            Text("キャッシュを削除")
                         }
                     }
                 }

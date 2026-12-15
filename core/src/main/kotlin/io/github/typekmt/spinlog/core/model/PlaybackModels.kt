@@ -234,3 +234,74 @@ data class DashboardReport(
     val topAlbums: List<RankedItem>,
     val deviceBreakdown: List<DeviceBreakdownItem>
 )
+
+/**
+ * Privacy & external network policy.
+ * Local-first defaults: offline-only mode is ON and external oEmbed artwork fetching is OFF.
+ */
+data class PrivacySettings(
+    val offlineOnlyMode: Boolean = true,
+    val oEmbedArtworkOptIn: Boolean = false
+) {
+    val canFetchExternalArtwork: Boolean
+        get() = !offlineOnlyMode && oEmbedArtworkOptIn
+}
+
+sealed interface DeepDiveTarget {
+    val displayTitle: String
+    val displaySubtitle: String?
+
+    data class Artist(
+        val creatorKey: String,
+        override val displayTitle: String
+    ) : DeepDiveTarget {
+        override val displaySubtitle: String? = null
+    }
+
+    data class Track(
+        val itemKey: String,
+        override val displayTitle: String,
+        override val displaySubtitle: String?
+    ) : DeepDiveTarget
+
+    data class Album(
+        val albumKey: String,
+        override val displayTitle: String,
+        override val displaySubtitle: String?
+    ) : DeepDiveTarget
+}
+
+data class DeepDiveReport(
+    val target: DeepDiveTarget,
+    val periodSelection: PeriodSelection,
+    val effectiveFilter: AnalyticsFilter,
+    val summary: SummaryStats,
+    val firstPlayedEpochMs: Long?,
+    val lastPlayedEpochMs: Long?,
+    val primarySpotifyUri: String?,
+    val yearlyTrends: List<YearlyBucket>,
+    val monthlyTrends: List<MonthlyBucket>,
+    val topTracks: List<RankedItem>,
+    val topAlbums: List<RankedItem>,
+    val deviceShares: List<DeviceShareRow>,
+    val recentPlays: List<NormalizedPlaybackRecord>,
+    val totalMatchingPlays: Int
+)
+
+data class TimelineQuery(
+    val searchText: String = "",
+    val deviceFamily: DeviceFamily? = null,
+    val onlySkipped: Boolean = false,
+    val sortNewestFirst: Boolean = true
+)
+
+data class TimelinePage(
+    val periodSelection: PeriodSelection,
+    val effectiveFilter: AnalyticsFilter,
+    val items: List<NormalizedPlaybackRecord>,
+    val totalMatchedCount: Int,
+    val limit: Int
+) {
+    val hasMore: Boolean
+        get() = totalMatchedCount > items.size
+}

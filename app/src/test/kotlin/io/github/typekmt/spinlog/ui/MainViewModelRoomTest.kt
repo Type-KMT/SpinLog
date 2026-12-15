@@ -3,7 +3,13 @@ package io.github.typekmt.spinlog.ui
 import android.app.Application
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import io.github.typekmt.spinlog.core.model.DeepDiveTarget
+import io.github.typekmt.spinlog.core.model.DeviceFamily
 import io.github.typekmt.spinlog.core.model.PeriodSelection
+import io.github.typekmt.spinlog.data.artwork.OEmbedArtworkRepository
+import io.github.typekmt.spinlog.data.artwork.OEmbedNetworkClient
+import io.github.typekmt.spinlog.data.preferences.PrivacyPreferences
+import java.io.File
 import io.github.typekmt.spinlog.core.model.RankingCategory
 import io.github.typekmt.spinlog.core.model.RankingSortMetric
 import io.github.typekmt.spinlog.data.local.SpinLogDatabase
@@ -191,5 +197,116 @@ class MainViewModelRoomTest {
         assertFalse(afterClear.hasImportBatches)
         assertTrue(afterClear.importBatches.isEmpty())
         assertEquals(PeriodSelection.AllTime, afterClear.periodSelection)
+    }
+
+    @Test
+    fun viewModel_deepDive_timelineSearch_andPrivacyOEmbedFlow_againstRealRoomDatabase() = runBlocking(Dispatchers.Default) {
+        val json = """
+            [
+              {
+                "ts": "2025-03-10T10:00:00Z",
+                "platform": "android",
+                "ms_played": 200000,
+                "master_metadata_track_name": "Starlight Echo",
+                "master_metadata_album_artist_name": "Synthetic Artist",
+                "master_metadata_album_album_name": "Orbit Album",
+                "spotify_track_uri": "spotify:track:4uLU6hMCjMI75M1A2tKUQC",
+                "skipped": false
+              },
+              {
+                "ts": "2025-03-11T10:00:00Z",
+                "platform": "windows",
+                "ms_played": 120000,
+                "master_metadata_track_name": "Midnight Signal",
+                "master_metadata_album_artist_name": "Synthetic Artist",
+                "master_metadata_album_album_name": "Orbit Album",
+                "spotify_track_uri": "spotify:track:5uLU6hMCjMI75M1A2tKUQD",
+                "skipped": true
+              }
+            ]
+        """.trimIndent()
+        val zipBytes = buildZip(
+            mapOf("Spotify Extended Streaming History/Streaming_History_Audio_2025_0.json" to json.toByteArray(StandardCharsets.UTF_8))
+        )
+        repository.importFromStream(ByteArrayInputStream(zipBytes), "phase3_vm.zip", isZip = true)
+
+        var networkCalls = 0
+        val fakeClient = object : OEmbedNetworkClient {
+            override suspend fun fetchOEmbedJson(oEmbedUrl: String): String {
+                networkCalls++
+                return """{"title":"Starlight Echo","thumbnail_url":"https://i.scdn.co/image/fake1"}"""
+            }
+            override suspend fun fetchImageBytes(imageUrl: String): ByteArray {
+                networkCalls++
+                return byteArrayOf(1, 2, 3, 4)
+            }
+        }
+        val cacheDir = File(application.cacheDir, "vm_test_artwork_${System.nanoTime()}").apply { mkdirs() }
+        val prefs = PrivacyPreferences(application).apply { resetToDefaults() }
+        val artworkRepo = OEmbedArtworkRepository(cacheDir, fakeClient)
+        val vm = MainViewModel(application, repository, prefs, artworkRepo)
+
+        try {
+            val loaded = withTimeout(5_000L) {
+                vm.uiState.first { it.hasAnyRecords && it.topArtists.isNotEmpty() }
+            }
+            // Defaults must be strictly offline-only & opt-out
+            assertTrue(loaded.privacySettings.offlineOnlyMode)
+            assertFalse(loaded.privacySettings.oEmbedArtworkOptIn)
+
+            // Search timeline
+            vm.updateTimelineSearch("Midnight")
+            vm.toggleTimelineOnlySkipped(true)
+            vm.selectTimelineDevice(DeviceFamily.WINDOWS)
+            val searched = withTimeout(5_000L) {
+                vm.uiState.first {
+                    it.timelinePage?.totalMatchedCount == 1 &&
+                        it.timelinePage.items.singleOrNull()?.displayTitle == "Midnight Signal"
+                }
+            }
+            assertEquals(1, searched.timelinePage?.items?.size)
+
+            // Open Artist Deep Dive -> artwork request blocked with 0 network calls by default
+            val artist = loaded.topArtists.first()
+            vm.openDeepDive(DeepDiveTarget.Artist(artist.key, artist.title))
+            val artistState = withTimeout(5_000L) {
+                vm.uiState.first { it.deepDiveReport?.summary?.totalPlays == 2 }
+            }
+            vm.requestArtworkForUri(artistState.deepDiveReport?.primarySpotifyUri)
+            val blockedState = withTimeout(5_000L) {
+                vm.uiState.first { it.deepDiveArtwork == ArtworkUiState.BlockedByPrivacy }
+            }
+            assertEquals(ArtworkUiState.BlockedByPrivacy, blockedState.deepDiveArtwork)
+            assertEquals(0, networkCalls)
+
+            // Enable opt-in & disable offline-only -> on-demand fetch succeeds and caches
+            vm.setOfflineOnlyMode(false)
+            vm.setOEmbedArtworkOptIn(true)
+            vm.requestArtworkForUri(artistState.deepDiveReport?.primarySpotifyUri)
+            val readyState = withTimeout(5_000L) {
+                vm.uiState.first { it.deepDiveArtwork is ArtworkUiState.Ready && it.artworkCacheCount == 1 }
+            }
+            assertEquals(2, networkCalls)
+            assertEquals(1, readyState.artworkCacheCount)
+
+            // Drill down to Track -> navigate back restores Artist
+            val track = artistState.deepDiveReport!!.topTracks.first()
+            vm.openDeepDive(DeepDiveTarget.Track(track.key, track.title, track.subtitle))
+            withTimeout(5_000L) { vm.uiState.first { it.deepDiveTarget is DeepDiveTarget.Track } }
+            vm.navigateBackFromDeepDive()
+            withTimeout(5_000L) { vm.uiState.first { it.deepDiveTarget is DeepDiveTarget.Artist } }
+
+            // clearAllData wipes DB, deep dive, and artwork cache
+            vm.clearAllData()
+            val cleared = withTimeout(5_000L) {
+                vm.uiState.first {
+                    !it.hasAnyRecords && !it.hasImportBatches && it.deepDiveTarget == null && it.artworkCacheCount == 0
+                }
+            }
+            assertEquals(0, cleared.artworkCacheCount)
+        } finally {
+            prefs.resetToDefaults()
+            cacheDir.deleteRecursively()
+        }
     }
 }

@@ -3,7 +3,12 @@ package io.github.typekmt.spinlog.core.analytics
 import io.github.typekmt.spinlog.core.model.AnalyticsFilter
 import io.github.typekmt.spinlog.core.model.AnalyticsKeyCodec
 import io.github.typekmt.spinlog.core.model.DashboardReport
+import io.github.typekmt.spinlog.core.model.DeepDiveReport
+import io.github.typekmt.spinlog.core.model.DeepDiveTarget
 import io.github.typekmt.spinlog.core.model.DeviceBreakdownItem
+import io.github.typekmt.spinlog.core.model.SpotifyLinks
+import io.github.typekmt.spinlog.core.model.TimelinePage
+import io.github.typekmt.spinlog.core.model.TimelineQuery
 import io.github.typekmt.spinlog.core.model.DeviceShareRow
 import io.github.typekmt.spinlog.core.model.MediaType
 import io.github.typekmt.spinlog.core.model.MonthlyBucket
@@ -102,6 +107,157 @@ object SpinLogAnalytics {
         sortByTime: Boolean = true,
         rankingLimit: Int = 50
     ): DashboardReport {
+        val scope = resolveArchiveScope(records, baseFilter, periodSelection)
+        val scoped = scope.scopedRecords
+
+        return DashboardReport(
+            periodSelection = scope.effectiveSelection,
+            effectiveFilter = scope.effectiveFilter,
+            archiveEarliestEpochMs = scope.archiveEarliestEpochMs,
+            archiveLatestEpochMs = scope.archiveLatestEpochMs,
+            availableYears = scope.availableYears,
+            summary = computeSummaryFromFiltered(scoped),
+            yearlyTrends = yearlyTrendsFromFiltered(scoped, scope.effectiveFilter.zoneId),
+            monthlyTrends = monthlyTrendsFromFiltered(scoped, scope.effectiveFilter.zoneId),
+            topTracks = topTracksFromFiltered(scoped, rankingLimit, sortByTime),
+            topArtists = topArtistsFromFiltered(scoped, rankingLimit, sortByTime),
+            topAlbums = topAlbumsFromFiltered(scoped, rankingLimit, sortByTime),
+            deviceBreakdown = deviceBreakdownFromFiltered(scoped)
+        )
+    }
+
+    /**
+     * Computes a detailed breakdown for a single Artist, Track, or Album using the exact same
+     * full-archive-anchored period resolution and collision-free identity keys as [computeDashboard].
+     */
+    fun computeDeepDive(
+        records: List<NormalizedPlaybackRecord>,
+        target: DeepDiveTarget,
+        baseFilter: AnalyticsFilter = AnalyticsFilter(),
+        periodSelection: PeriodSelection = PeriodSelection.AllTime,
+        sortByTime: Boolean = true,
+        recentLimit: Int = 50,
+        topSubItemsLimit: Int = 20
+    ): DeepDiveReport {
+        val scope = resolveArchiveScope(records, baseFilter, periodSelection)
+        val matched = scope.scopedRecords.filter { r ->
+            when (target) {
+                is DeepDiveTarget.Artist -> r.stableCreatorKey == target.creatorKey
+                is DeepDiveTarget.Track -> r.stableItemKey == target.itemKey
+                is DeepDiveTarget.Album -> r.stableAlbumKey == target.albumKey
+            }
+        }
+
+        val summary = computeSummaryFromFiltered(matched)
+        val devices = deviceBreakdownFromFiltered(matched)
+        val safeRecentLimit = recentLimit.coerceAtLeast(1)
+        val recentPlays = matched
+            .sortedWith(
+                compareByDescending<NormalizedPlaybackRecord> { it.playedAtEpochMs }
+                    .thenBy { it.recordHash }
+            )
+            .take(safeRecentLimit)
+
+        val topTracks = when (target) {
+            is DeepDiveTarget.Artist, is DeepDiveTarget.Album ->
+                topTracksFromFiltered(matched, topSubItemsLimit, sortByTime)
+            is DeepDiveTarget.Track -> emptyList()
+        }
+        val topAlbums = when (target) {
+            is DeepDiveTarget.Artist ->
+                topAlbumsFromFiltered(matched, topSubItemsLimit, sortByTime)
+            is DeepDiveTarget.Track, is DeepDiveTarget.Album -> emptyList()
+        }
+
+        return DeepDiveReport(
+            target = target,
+            periodSelection = scope.effectiveSelection,
+            effectiveFilter = scope.effectiveFilter,
+            summary = summary,
+            firstPlayedEpochMs = summary.earliestEpochMs,
+            lastPlayedEpochMs = summary.latestEpochMs,
+            primarySpotifyUri = resolvePrimarySpotifyUri(matched),
+            yearlyTrends = yearlyTrendsFromFiltered(matched, scope.effectiveFilter.zoneId),
+            monthlyTrends = monthlyTrendsFromFiltered(matched, scope.effectiveFilter.zoneId),
+            topTracks = topTracks,
+            topAlbums = topAlbums,
+            deviceShares = computeDeviceShares(devices),
+            recentPlays = recentPlays,
+            totalMatchingPlays = matched.size
+        )
+    }
+
+    /**
+     * Searches and filters playback history within the active period and analytics filter,
+     * returning a bounded deterministic page suitable for responsive UI display.
+     */
+    fun queryTimeline(
+        records: List<NormalizedPlaybackRecord>,
+        baseFilter: AnalyticsFilter = AnalyticsFilter(),
+        periodSelection: PeriodSelection = PeriodSelection.AllTime,
+        query: TimelineQuery = TimelineQuery(),
+        limit: Int = 100
+    ): TimelinePage {
+        val scope = resolveArchiveScope(records, baseFilter, periodSelection)
+        val tokens = query.searchText
+            .trim()
+            .split(Regex("\\s+"))
+            .filter { it.isNotEmpty() }
+            .map { it.lowercase(Locale.ROOT) }
+
+        val matched = scope.scopedRecords.filter { r ->
+            if (query.deviceFamily != null && r.deviceFamily != query.deviceFamily) return@filter false
+            if (query.onlySkipped && r.skipped != true) return@filter false
+            if (tokens.isEmpty()) return@filter true
+
+            val title = r.displayTitle.lowercase(Locale.ROOT)
+            val creator = r.displayCreator.lowercase(Locale.ROOT)
+            val album = r.albumName?.trim()?.lowercase(Locale.ROOT).orEmpty()
+            val platform = r.platformRaw.lowercase(Locale.ROOT)
+            val deviceName = r.deviceFamily.name.lowercase(Locale.ROOT)
+
+            tokens.all { token ->
+                title.contains(token) ||
+                    creator.contains(token) ||
+                    album.contains(token) ||
+                    platform.contains(token) ||
+                    deviceName.contains(token)
+            }
+        }
+
+        val comparator = if (query.sortNewestFirst) {
+            compareByDescending<NormalizedPlaybackRecord> { it.playedAtEpochMs }
+                .thenBy { it.recordHash }
+        } else {
+            compareBy<NormalizedPlaybackRecord> { it.playedAtEpochMs }
+                .thenBy { it.recordHash }
+        }
+
+        val safeLimit = limit.coerceAtLeast(1)
+        val sorted = matched.sortedWith(comparator)
+        return TimelinePage(
+            periodSelection = scope.effectiveSelection,
+            effectiveFilter = scope.effectiveFilter,
+            items = sorted.take(safeLimit),
+            totalMatchedCount = sorted.size,
+            limit = safeLimit
+        )
+    }
+
+    private data class ArchiveScope(
+        val effectiveSelection: PeriodSelection,
+        val effectiveFilter: AnalyticsFilter,
+        val archiveEarliestEpochMs: Long?,
+        val archiveLatestEpochMs: Long?,
+        val availableYears: List<Int>,
+        val scopedRecords: List<NormalizedPlaybackRecord>
+    )
+
+    private fun resolveArchiveScope(
+        records: List<NormalizedPlaybackRecord>,
+        baseFilter: AnalyticsFilter,
+        periodSelection: PeriodSelection
+    ): ArchiveScope {
         val archiveYears = availableYears(records, baseFilter.zoneId)
         var archiveEarliest: Long? = null
         var archiveLatest: Long? = null
@@ -124,21 +280,45 @@ object SpinLogAnalytics {
         val effectiveFilter = baseFilter.copy(startEpochMs = startMs, endEpochMs = endMs)
         val scoped = filterRecords(records, effectiveFilter)
 
-        return DashboardReport(
-            periodSelection = effectiveSelection,
+        return ArchiveScope(
+            effectiveSelection = effectiveSelection,
             effectiveFilter = effectiveFilter,
             archiveEarliestEpochMs = archiveEarliest,
             archiveLatestEpochMs = archiveLatest,
             availableYears = archiveYears,
-            summary = computeSummaryFromFiltered(scoped),
-            yearlyTrends = yearlyTrendsFromFiltered(scoped, effectiveFilter.zoneId),
-            monthlyTrends = monthlyTrendsFromFiltered(scoped, effectiveFilter.zoneId),
-            topTracks = topTracksFromFiltered(scoped, rankingLimit, sortByTime),
-            topArtists = topArtistsFromFiltered(scoped, rankingLimit, sortByTime),
-            topAlbums = topAlbumsFromFiltered(scoped, rankingLimit, sortByTime),
-            deviceBreakdown = deviceBreakdownFromFiltered(scoped)
+            scopedRecords = scoped
         )
     }
+
+    private fun resolvePrimarySpotifyUri(records: List<NormalizedPlaybackRecord>): String? {
+        data class UriStat(val uri: String, var count: Int, var latestEpochMs: Long)
+        val stats = HashMap<String, UriStat>()
+        for (r in records) {
+            val raw = AnalyticsKeyCodec.normalizeUri(r.spotifyTrackUri)
+                ?: AnalyticsKeyCodec.normalizeUri(r.spotifyEpisodeUri)
+                ?: continue
+            val parsed = SpotifyLinks.parse(raw) ?: continue
+            val canonical = parsed.spotifyUri
+            val existing = stats[canonical]
+            if (existing == null) {
+                stats[canonical] = UriStat(canonical, 1, r.playedAtEpochMs)
+            } else {
+                existing.count++
+                if (r.playedAtEpochMs > existing.latestEpochMs) {
+                    existing.latestEpochMs = r.playedAtEpochMs
+                }
+            }
+        }
+        return stats.values
+            .sortedWith(
+                compareByDescending<UriStat> { it.count }
+                    .thenByDescending { it.latestEpochMs }
+                    .thenBy { it.uri }
+            )
+            .firstOrNull()
+            ?.uri
+    }
+
 
     /**
      * Converts [devices] into exact, lossless chart shares covering every present device family.
