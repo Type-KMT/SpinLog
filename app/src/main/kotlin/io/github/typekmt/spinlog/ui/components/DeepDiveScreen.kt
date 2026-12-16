@@ -56,9 +56,11 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.typekmt.spinlog.core.model.DeepDiveReport
 import io.github.typekmt.spinlog.core.model.DeepDiveTarget
+import io.github.typekmt.spinlog.core.model.PeriodSelection
 import io.github.typekmt.spinlog.core.model.PrivacySettings
 import io.github.typekmt.spinlog.core.model.RankingCategory
 import io.github.typekmt.spinlog.core.model.RankingSortMetric
@@ -123,9 +125,16 @@ fun DeepDiveContent(
                     report.periodSelection, report.effectiveFilter,
                     archiveEarliestEpochMs, archiveLatestEpochMs
                 ),
-                artworkState = artworkState
+                artworkState = artworkState,
+                hasObservation = report.periodSelection !is PeriodSelection.CustomRange || archiveMonths.isNotEmpty()
             )
-            ArtworkControls(
+            var showLinks by rememberSaveable(report.target) { mutableStateOf(false) }
+            DetailDisclosure(
+                label = if (privacySettings.offlineOnlyMode) "Spotify・画像設定（オフライン）" else "Spotify・画像設定",
+                expanded = showLinks,
+                onClick = { showLinks = !showLinks }
+            )
+            if (showLinks) ArtworkControls(
                 report = report,
                 privacy = privacySettings,
                 artwork = artworkState,
@@ -141,6 +150,10 @@ fun DeepDiveContent(
             )
         }
     }
+}
+
+private enum class DetailSection(val label: String) {
+    TRACKS("楽曲"), ALBUMS("アルバム"), TREND("推移"), RECENT("再生記録"), DEVICES("端末")
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -169,103 +182,117 @@ private fun DetailList(
     }
     val listState = rememberLazyListState()
     val jump = rememberCoroutineScope()
-    // Two fixed items (cover and trends), then each present list gives one heading
-    // plus its rows, and the optional device card gives one item.
-    val diaryHeadingIndex = 2 +
-        (if (report.topTracks.isEmpty()) 0 else 1 + report.topTracks.size) +
-        (if (report.topAlbums.isEmpty()) 0 else 1 + report.topAlbums.size) +
-        (if (report.deviceShares.isEmpty()) 0 else 1)
+    val sections = buildList {
+        if (report.topTracks.isNotEmpty()) add(DetailSection.TRACKS)
+        if (report.topAlbums.isNotEmpty()) add(DetailSection.ALBUMS)
+        add(DetailSection.TREND)
+        add(DetailSection.RECENT)
+        if (report.deviceShares.isNotEmpty()) add(DetailSection.DEVICES)
+    }
+    // Only a section name is saved, not an artist, URI, or record identifier.
+    var sectionName by rememberSaveable(scopeKey) { mutableStateOf(sections.first().name) }
+    val current = sections.firstOrNull { it.name == sectionName } ?: sections.first()
+    val charts = rememberSaveableStateHolder()
+    val order = if (sortMetric == RankingSortMetric.BY_TIME) "再生時間順" else "回数順"
     LazyColumn(
         state = listState,
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         item(key = "cover", contentType = "cover") {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                header()
-                if (diary.isNotEmpty()) {
-                    TextButton(
-                        onClick = { jump.launch { listState.scrollToItem(diaryHeadingIndex) } },
-                        modifier = Modifier.heightIn(min = 48.dp)
-                    ) {
-                        Text("再生の記録へ移動")
-                    }
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) { header() }
+        }
+        item(key = "sections", contentType = "sections") {
+            FlowRow(
+                Modifier.fillMaxWidth().selectableGroup(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                sections.forEach { section ->
+                    FilterChip(
+                        selected = section == current,
+                        onClick = {
+                            sectionName = section.name
+                            jump.launch { listState.scrollToItem(1) }
+                        },
+                        label = { Text(section.label) }
+                    )
                 }
             }
         }
-
         // Empty matching data must not remove the period: empty and unobserved months differ.
-        item(key = "trends", contentType = "chart") {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("聴いた時間の流れ", style = MaterialTheme.typography.titleLarge,
-                    modifier = Modifier.semantics { heading() })
-                FlowRow(
-                    modifier = Modifier.selectableGroup(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    FilterChip(
-                        selected = !showYearlyTrend,
-                        onClick = { showYearlyTrend = false },
-                        label = { Text("月別") }
-                    )
-                    FilterChip(
-                        selected = showYearlyTrend,
-                        onClick = { showYearlyTrend = true },
-                        label = { Text("年別") }
-                    )
-                }
-                FlowRow(
-                    modifier = Modifier.selectableGroup(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    FilterChip(
-                        selected = trendMetric == RankingSortMetric.BY_TIME,
-                        onClick = { trendByTime = true },
-                        label = { Text("再生時間") }
-                    )
-                    FilterChip(
-                        selected = trendMetric == RankingSortMetric.BY_PLAYS,
-                        onClick = { trendByTime = false },
-                        label = { Text("再生回数") }
-                    )
-                }
-                if (showYearlyTrend) {
-                    TrendBarChartCard(
-                        title = "年別推移（記録のある年）",
-                        entries = remember(report.yearlyTrends) {
-                            report.yearlyTrends.map {
-                                TrendBarEntry("${it.year}", "${it.year}年", it.playCount, it.totalMsPlayed)
-                            }
-                        },
-                        metric = trendMetric,
-                        scopeKey = scopeKey
-                    )
-                } else {
-                    val months = remember(
-                        report.monthlyTrends, report.effectiveFilter, archiveEarliestEpochMs, archiveLatestEpochMs, archiveMonths
+        if (current == DetailSection.TREND) item(key = "trends", contentType = "chart") {
+            charts.SaveableStateProvider("detail-chart") {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("聴き方の推移", style = MaterialTheme.typography.titleLarge,
+                        modifier = Modifier.semantics { heading() })
+                    FlowRow(
+                        modifier = Modifier.selectableGroup(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        calendarTrendEntries(
-                            report.monthlyTrends, report.effectiveFilter, archiveEarliestEpochMs, archiveLatestEpochMs,
-                            archiveMonths, latestOnly = true
+                        FilterChip(
+                            selected = !showYearlyTrend,
+                            onClick = { showYearlyTrend = false },
+                            label = { Text("月別") }
+                        )
+                        FilterChip(
+                            selected = showYearlyTrend,
+                            onClick = { showYearlyTrend = true },
+                            label = { Text("年別") }
                         )
                     }
-                    TrendBarChartCard(
-                        title = if (months.isEmpty()) "月別推移" else "月別推移（末尾${months.size}か月）",
-                        entries = months,
-                        metric = trendMetric,
-                        scopeKey = scopeKey,
-                        comparisonFilter = report.effectiveFilter
-                    )
+                    FlowRow(
+                        modifier = Modifier.selectableGroup(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilterChip(
+                            selected = trendMetric == RankingSortMetric.BY_TIME,
+                            onClick = { trendByTime = true },
+                            label = { Text("再生時間") }
+                        )
+                        FilterChip(
+                            selected = trendMetric == RankingSortMetric.BY_PLAYS,
+                            onClick = { trendByTime = false },
+                            label = { Text("再生回数") }
+                        )
+                    }
+                    if (showYearlyTrend) {
+                        TrendBarChartCard(
+                            title = "年別推移（記録のある年）",
+                            entries = remember(report.yearlyTrends) {
+                                report.yearlyTrends.map {
+                                    TrendBarEntry("${it.year}", "${it.year}年", it.playCount, it.totalMsPlayed)
+                                }
+                            },
+                            metric = trendMetric,
+                            scopeKey = scopeKey
+                        )
+                    } else {
+                        val months = remember(
+                            report.monthlyTrends, report.effectiveFilter, archiveEarliestEpochMs, archiveLatestEpochMs, archiveMonths
+                        ) {
+                            calendarTrendEntries(
+                                report.monthlyTrends, report.effectiveFilter, archiveEarliestEpochMs, archiveLatestEpochMs,
+                                archiveMonths, latestOnly = false
+                            )
+                        }
+                        TrendBarChartCard(
+                            title = "月別推移",
+                            entries = months,
+                            metric = trendMetric,
+                            scopeKey = scopeKey,
+                            comparisonFilter = report.effectiveFilter
+                        )
+                    }
                 }
             }
         }
 
         // Top tracks within Artist or Album
-        if (report.topTracks.isNotEmpty()) {
+        if (current == DetailSection.TRACKS) {
             item(key = "tracks", contentType = "heading") {
                 Text(
-                    text = "よく聴いた楽曲（Top ${report.topTracks.size}）",
+                    text = "楽曲 上位${report.topTracks.size}件・$order",
                     modifier = Modifier.semantics { heading() },
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold
@@ -295,10 +322,10 @@ private fun DetailList(
         }
 
         // Top albums within Artist
-        if (report.topAlbums.isNotEmpty()) {
+        if (current == DetailSection.ALBUMS) {
             item(key = "albums", contentType = "heading") {
                 Text(
-                    text = "よく聴いたアルバム（Top ${report.topAlbums.size}）",
+                    text = "アルバム 上位${report.topAlbums.size}件・$order",
                     modifier = Modifier.semantics { heading() },
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold
@@ -328,81 +355,85 @@ private fun DetailList(
         }
 
         // Device breakdown
-        if (report.deviceShares.isNotEmpty()) {
+        if (current == DetailSection.DEVICES) {
             item(key = "devices", contentType = "devices") {
                 DeviceBreakdownCard(shares = report.deviceShares)
             }
         }
 
-        item(key = "recent", contentType = "heading") {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(
-                    text = "再生の記録",
-                    modifier = Modifier.semantics { heading() },
-                    style = MaterialTheme.typography.titleLarge
-                )
-                Text(
-                    text = if (diary.isEmpty()) {
-                        "選択中の期間・条件に一致する記録はありません。"
-                    } else {
-                        String.format(Locale.JAPAN, "最新 %,d件 ／ 条件に一致する %,d件（%s）",
-                            report.recentPlays.size, report.totalMatchingPlays, report.effectiveFilter.zoneId.id)
-                    },
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        }
-        items(
-            diary,
-            key = { it.key },
-            contentType = { if (it is ListeningDiaryItem.Day) "diary-heading" else "play" }
-        ) { item ->
-            when (item) {
-                is ListeningDiaryItem.Day -> {
+        if (current == DetailSection.RECENT) {
+            item(key = "recent", contentType = "heading") {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
-                        item.title,
-                        modifier = Modifier.padding(top = 4.dp).semantics { heading() },
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.primary
+                        text = "再生の記録",
+                        modifier = Modifier.semantics { heading() },
+                        style = MaterialTheme.typography.titleLarge
+                    )
+                    Text(
+                        text = if (diary.isEmpty()) {
+                            "選択中の期間・条件に一致する記録はありません。"
+                        } else {
+                            String.format(Locale.JAPAN, "最新 %,d件 ／ 該当 %,d件・終了時刻（%s）",
+                                report.recentPlays.size, report.totalMatchingPlays, report.effectiveFilter.zoneId.id)
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                is ListeningDiaryItem.Play -> {
-                    val record = item.record
-                    val track = report.target as? DeepDiveTarget.Track
-                    val currentTrack = track != null && track.itemKey == record.stableItemKey
-                    val openTrack = if (currentTrack) Modifier else Modifier.clickable(
-                        role = Role.Button,
-                        onClickLabel = "この記録の詳細を開く"
-                    ) {
-                        onOpenDeepDive(
-                            DeepDiveTarget.Track(record.stableItemKey, record.displayTitle, record.displayCreator)
+            }
+            items(
+                diary,
+                key = { it.key },
+                contentType = { if (it is ListeningDiaryItem.Day) "diary-heading" else "play" }
+            ) { item ->
+                when (item) {
+                    is ListeningDiaryItem.Day -> {
+                        Text(
+                            item.title,
+                            modifier = Modifier.padding(top = 4.dp).semantics { heading() },
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.primary
                         )
                     }
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = MaterialTheme.shapes.medium,
-                        color = MaterialTheme.colorScheme.surfaceContainer
-                    ) {
-                        Column(
-                            modifier = openTrack.heightIn(min = 48.dp)
-                                .semantics(mergeDescendants = true) {}
-                                .padding(horizontal = 14.dp, vertical = 10.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                    is ListeningDiaryItem.Play -> {
+                        val record = item.record
+                        val track = report.target as? DeepDiveTarget.Track
+                        val currentTrack = track != null && track.itemKey == record.stableItemKey
+                        val openTrack = if (currentTrack) Modifier else Modifier.clickable(
+                            role = Role.Button,
+                            onClickLabel = "この記録の詳細を開く"
                         ) {
-                            Text(aliases.title(record), style = MaterialTheme.typography.titleMedium)
-                            Text(aliases.creator(record), style = MaterialTheme.typography.bodyMedium)
-                            Text(
-                                "${item.time} ・ ${deviceFamilyLabel(record.deviceFamily)}" +
-                                    if (record.skipped == true) " ・ スキップ" else "",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            onOpenDeepDive(
+                                DeepDiveTarget.Track(record.stableItemKey, record.displayTitle, record.displayCreator)
                             )
-                            Text(
-                                listeningDurationLabel(record.msPlayed),
-                                style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.primary
-                            )
+                        }
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = MaterialTheme.shapes.medium,
+                            color = MaterialTheme.colorScheme.surfaceContainer
+                        ) {
+                            Column(
+                                modifier = openTrack.heightIn(min = 48.dp)
+                                    .semantics(mergeDescendants = true) {}
+                                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(aliases.title(record), style = MaterialTheme.typography.titleMedium)
+                                Text(aliases.creator(record), style = MaterialTheme.typography.bodyMedium)
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text(
+                                        "${item.time} ・ ${deviceFamilyLabel(record.deviceFamily)}" +
+                                            if (record.skipped == true) " ・ スキップ" else "",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Text(
+                                        listeningDurationLabel(record.msPlayed),
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -418,7 +449,8 @@ private fun DetailCover(
     report: DeepDiveReport,
     aliases: AliasPresentation,
     scopeCaption: String?,
-    artworkState: ArtworkUiState
+    artworkState: ArtworkUiState,
+    hasObservation: Boolean
 ) {
     val (kind, icon) = when (report.target) {
         is DeepDiveTarget.Artist -> "アーティスト" to Icons.Rounded.Person
@@ -428,6 +460,8 @@ private fun DetailCover(
     val link = report.spotifyLinkTarget
     val representative = link?.scope == SpotifyLinkScope.REPRESENTATIVE_TRACK
     val summary = report.summary
+    val highlight = remember(report) { detailHighlight(report) }
+    var expanded by rememberSaveable(report.target, report.effectiveFilter) { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Surface(
             modifier = Modifier.fillMaxWidth(),
@@ -436,8 +470,8 @@ private fun DetailCover(
             contentColor = Page
         ) {
             Column(
-                modifier = Modifier.padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -445,26 +479,32 @@ private fun DetailCover(
                 ) {
                     ArtworkThumbnailBox(artworkState, icon, representative)
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(kind, color = Ribbon, style = MaterialTheme.typography.labelLarge)
-                        Text(periodSelectionLabel(report.periodSelection), style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            if (representative && artworkState is ArtworkUiState.Ready) "$kind ・ 画像は代表曲" else kind,
+                            color = Ribbon, style = MaterialTheme.typography.labelLarge
+                        )
+                        Text(scopeCaption ?: periodSelectionLabel(report.periodSelection), style = MaterialTheme.typography.bodyMedium)
                     }
                 }
                 // Do not constrain long titles to the narrow space alongside the artwork.
                 Text(
                     aliases.targetTitle(report.target),
                     modifier = Modifier.semantics { heading() },
-                    style = MaterialTheme.typography.headlineMedium
+                    style = MaterialTheme.typography.headlineSmall,
+                    maxLines = if (expanded) Int.MAX_VALUE else 2,
+                    overflow = TextOverflow.Ellipsis
                 )
                 aliases.targetSubtitle(report.target)?.takeIf { it.isNotBlank() }?.let {
-                    Text(it, style = MaterialTheme.typography.titleLarge)
+                    Text(it, style = MaterialTheme.typography.titleMedium,
+                        maxLines = if (expanded) Int.MAX_VALUE else 2, overflow = TextOverflow.Ellipsis)
                 }
                 FlowRow(
                     modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
                     horizontalArrangement = Arrangement.spacedBy(20.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    DetailValue("総再生時間", listeningDurationLabel(summary.totalMsPlayed))
-                    DetailValue("再生回数", String.format(Locale.US, "%,d回", summary.totalPlays))
+                    DetailValue("総再生時間", if (hasObservation) listeningDurationLabel(summary.totalMsPlayed) else "不明")
+                    DetailValue("再生回数", if (hasObservation) String.format(Locale.US, "%,d回", summary.totalPlays) else "不明")
                 }
             }
         }
@@ -476,35 +516,52 @@ private fun DetailCover(
             contentColor = MaterialTheme.colorScheme.onSecondaryContainer
         ) {
             Column(
-                modifier = Modifier.padding(horizontal = 18.dp, vertical = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
-                Text(
-                    "この期間・条件での記録",
-                    modifier = Modifier.semantics { heading() },
-                    style = MaterialTheme.typography.titleMedium
-                )
-                scopeCaption?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
-                Text(
-                    "${detailFilterCaption(report.effectiveFilter)}  /  ${report.effectiveFilter.zoneId.id}",
-                    style = MaterialTheme.typography.bodyMedium
-                )
-                if (summary.totalPlays == 0) {
-                    Text("取り込んだ履歴に該当する記録はありません。")
+                if (!hasObservation) {
+                    Text("この指定期間には取り込まれた記録がありません。")
+                } else if (highlight == null) {
+                    Text("期間・条件に一致する記録はありません。")
                 } else {
-                    detailMilestones(report).forEach { point ->
-                        FlowRow(
-                            modifier = Modifier.fillMaxWidth().semantics(mergeDescendants = true) {},
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            Text(point.label, style = MaterialTheme.typography.titleMedium)
-                            Text(point.timestamp, style = MaterialTheme.typography.bodyLarge)
-                        }
+                    highlight.peak?.let {
+                        Text(it, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                     }
-                    Text(skipRateLabel(summary), style = MaterialTheme.typography.bodyMedium)
+                    highlight.firstAndLast?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+                }
+                Text(detailFilterCaption(report.effectiveFilter), style = MaterialTheme.typography.labelLarge)
+                DetailDisclosure(
+                    label = "タイトル・集計の詳細",
+                    expanded = expanded,
+                    onClick = { expanded = !expanded }
+                )
+                if (expanded) {
+                    Text("該当する月 ${highlight?.activeMonths ?: 0}か月 ・ ${report.effectiveFilter.zoneId.id}",
+                        style = MaterialTheme.typography.bodyMedium)
+                    if (highlight != null) {
+                        Text("期間内の再生終了時刻", style = MaterialTheme.typography.titleSmall)
+                        detailMilestones(report).forEach { point ->
+                            Text("${point.label}  ${point.timestamp}", style = MaterialTheme.typography.bodyMedium)
+                        }
+                        Text(skipRateLabel(summary), style = MaterialTheme.typography.bodyMedium)
+                        Text("総再生時間  ${exactDuration(summary.totalMsPlayed)}",
+                            style = MaterialTheme.typography.bodyMedium)
+                    }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun DetailDisclosure(label: String, expanded: Boolean, onClick: () -> Unit) {
+    TextButton(
+        onClick = onClick,
+        modifier = Modifier.heightIn(min = 48.dp).semantics {
+            stateDescription = if (expanded) "展開中" else "折りたたみ"
+        }
+    ) {
+        Text(if (expanded) "${label}を閉じる" else "${label}を開く")
     }
 }
 
@@ -634,11 +691,11 @@ private fun ArtworkThumbnailBox(
         Image(
             bitmap = imageBitmap,
             contentDescription = if (representative) "代表曲のアートワーク" else "アートワーク",
-            modifier = Modifier.size(56.dp),
+            modifier = Modifier.size(44.dp),
             contentScale = ContentScale.Fit
         )
     } else {
-        Surface(modifier = Modifier.size(56.dp), shape = CircleShape, color = Ribbon, contentColor = Cover) {
+        Surface(modifier = Modifier.size(44.dp), shape = CircleShape, color = Ribbon, contentColor = Cover) {
             Box(contentAlignment = Alignment.Center) {
                 if (artworkState is ArtworkUiState.Loading) {
                     CircularProgressIndicator(modifier = Modifier.size(26.dp), strokeWidth = 3.dp, color = Cover)

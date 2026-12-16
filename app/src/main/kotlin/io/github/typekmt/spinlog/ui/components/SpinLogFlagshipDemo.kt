@@ -51,7 +51,8 @@ internal fun SpinLogFlagshipDemo(onClose: () -> Unit) {
     val rows = remember { eraDemoRows() }
     val filters = remember { AnalyticsFilter(zoneId = demoZone) }
     ListeningEraWorkbench(
-        latestEpochMs = rows.last().playedAtEpochMs,
+        latestEpochMs = rows.maxOf { it.playedAtEpochMs },
+        earliestEpochMs = rows.minOf { it.playedAtEpochMs },
         filter = filters,
         load = { request ->
             flow {

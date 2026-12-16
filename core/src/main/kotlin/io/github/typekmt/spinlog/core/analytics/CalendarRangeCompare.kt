@@ -52,7 +52,7 @@ object CalendarRangeCompare {
         val fixed = zone.rules.isFixedOffset
         val aRange = if (fixed) request.a.instants(zone) else candidateInstants(request.a)
         val bRange = if (fixed) request.b.instants(zone) else candidateInstants(request.b)
-        val rules = filters.copy(startEpochMs = null, endEpochMs = null)
+        val rules = filters.withoutPeriod()
         val a = Accumulator()
         val b = Accumulator()
         records.forEachIndexed { index, row ->

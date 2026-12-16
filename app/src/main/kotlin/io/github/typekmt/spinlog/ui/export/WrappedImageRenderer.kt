@@ -12,6 +12,8 @@ import io.github.typekmt.spinlog.core.model.DeviceFamily
 import io.github.typekmt.spinlog.core.model.PeriodSelection
 import io.github.typekmt.spinlog.core.model.RankingSortMetric
 import io.github.typekmt.spinlog.ui.MainUiState
+import io.github.typekmt.spinlog.ui.components.customArchiveNote
+import io.github.typekmt.spinlog.ui.components.listeningDurationLabel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -78,6 +80,7 @@ object WrappedImageRenderer {
 
     fun buildCardData(state: MainUiState, aggregatesOnly: Boolean = false): WrappedCardData? {
         val summary = state.summary ?: return null
+        if (state.periodSelection is PeriodSelection.CustomRange && state.archiveMonths.isEmpty()) return null
         val zoneId = state.filter.zoneId
         val periodTitle = when (val p = state.periodSelection) {
             PeriodSelection.AllTime -> "全期間"
@@ -85,6 +88,7 @@ object WrappedImageRenderer {
             PeriodSelection.Last90Days -> "直近90日"
             PeriodSelection.Last365Days -> "直近365日"
             is PeriodSelection.SpecificYear -> "${p.year}年"
+            is PeriodSelection.CustomRange -> "指定期間"
         }
         val periodRangeText = when (val p = state.periodSelection) {
             PeriodSelection.Last30Days,
@@ -112,6 +116,12 @@ object WrappedImageRenderer {
                 }
             }
             is PeriodSelection.SpecificYear -> "${p.year}/01/01–${p.year}/12/31"
+            is PeriodSelection.CustomRange -> buildString {
+                append("${p.first.format(DATE_FORMATTER)}–${p.last.format(DATE_FORMATTER)}")
+                customArchiveNote(p, zoneId, state.archiveEarliestEpochMs, state.archiveLatestEpochMs)?.let {
+                    append(" ・ "); append(it)
+                }
+            }
         }
 
         val sortLabel = when (state.rankingSortMetric) {
@@ -134,7 +144,7 @@ object WrappedImageRenderer {
             periodTitle = periodTitle,
             periodRangeText = periodRangeText,
             filterSummary = filterParts.joinToString(" ・ "),
-            totalHoursText = String.format(Locale.US, "%.1f h", summary.totalHours),
+            totalHoursText = listeningDurationLabel(summary.totalMsPlayed),
             totalPlaysText = String.format(Locale.US, "%,d 回", summary.totalPlays),
             uniqueArtistsText = String.format(Locale.US, "%,d 組", summary.uniqueCreators),
             uniqueTracksText = String.format(Locale.US, "%,d 曲", summary.uniqueTitles),
@@ -145,13 +155,13 @@ object WrappedImageRenderer {
             topArtists = (if (aggregatesOnly) emptyList() else state.topArtists.take(5)).map { item ->
                 WrappedRankEntry(
                     title = item.title,
-                    metricText = String.format(Locale.US, "%.1fh / %d回", item.totalHours, item.playCount)
+                    metricText = String.format(Locale.US, "%s / %d回", listeningDurationLabel(item.totalMsPlayed), item.playCount)
                 )
             },
             topTracks = (if (aggregatesOnly) emptyList() else state.topTracks.take(5)).map { item ->
                 WrappedRankEntry(
                     title = item.title,
-                    metricText = String.format(Locale.US, "%.1fh / %d回", item.totalHours, item.playCount)
+                    metricText = String.format(Locale.US, "%s / %d回", listeningDurationLabel(item.totalMsPlayed), item.playCount)
                 )
             }
         )

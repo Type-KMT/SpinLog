@@ -7,6 +7,11 @@ import io.github.typekmt.spinlog.core.model.NormalizedPlaybackRecord
 import io.github.typekmt.spinlog.core.model.DeviceBreakdownItem
 import io.github.typekmt.spinlog.core.model.DeviceFamily
 import io.github.typekmt.spinlog.core.model.RankedItem
+import io.github.typekmt.spinlog.core.model.PeriodSelection
+import java.time.Instant
+import java.time.LocalDate
+import java.time.YearMonth
+import java.time.ZoneOffset
 import io.github.typekmt.spinlog.core.model.SummaryStats
 import io.github.typekmt.spinlog.ui.MainUiState
 import org.junit.Assert.*
@@ -41,6 +46,22 @@ class WrappedVisibilityTest {
         assertNull(compact.peakWeekdayText)
         assertFalse(compact.filterSummary.contains("順位基準"))
         assertEquals("9 回", compact.totalPlaysText)
+    }
+
+    @Test fun customRangeWithoutRecordsCannotGenerateAMisleadingZeroCard() {
+        val range = PeriodSelection.CustomRange(LocalDate.of(2025, 1, 1), LocalDate.of(2025, 2, 1))
+        val scope = data.copy(
+            periodSelection = range, filter = AnalyticsFilter(zoneId = ZoneOffset.UTC, calendarRange = range),
+            archiveEarliestEpochMs = Instant.parse("2025-01-15T00:00:00Z").toEpochMilli(),
+            archiveLatestEpochMs = Instant.parse("2025-01-31T00:00:00Z").toEpochMilli()
+        )
+        assertNull(WrappedImageRenderer.buildCardData(scope))
+        val observed = scope.copy(archiveMonths = setOf(YearMonth.of(2025, 1)))
+        val card = WrappedImageRenderer.buildCardData(observed)!!
+        assertTrue(card.periodRangeText!!.contains("取込範囲は一部"))
+        assertEquals("2分", card.totalHoursText)
+        val short = observed.copy(summary = observed.summary!!.copy(totalMsPlayed = 999))
+        assertEquals("1秒未満", WrappedImageRenderer.buildCardData(short)!!.totalHoursText)
     }
 
     @Test fun defaultWrappedKeepsOriginalDetailsAndSameTotals() {

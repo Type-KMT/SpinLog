@@ -36,6 +36,12 @@ internal fun NormalizedPlaybackRecord.matchesFilter(filter: AnalyticsFilter): Bo
     if (msPlayed < filter.minMsPlayed) return false
     if (filter.startEpochMs != null && playedAtEpochMs < filter.startEpochMs) return false
     if (filter.endEpochMs != null && playedAtEpochMs > filter.endEpochMs) return false
+    filter.calendarRange?.let { window ->
+        if (!filter.zoneId.rules.isFixedOffset || filter.startEpochMs == null || filter.endEpochMs == null) {
+            val day = Instant.ofEpochMilli(playedAtEpochMs).atZone(filter.zoneId).toLocalDate()
+            if (day < window.first || day > window.last) return false
+        }
+    }
     return when (mediaType) {
         MediaType.TRACK -> true
         MediaType.VIDEO_TRACK -> filter.includeVideoTracks
@@ -92,6 +98,8 @@ object SpinLogAnalytics {
                 val start = Instant.ofEpochMilli(end).atZone(zoneId).minusDays(365).toInstant().toEpochMilli()
                 start to end
             }
+            is PeriodSelection.CustomRange ->
+                customRangeBounds(selection, zoneId)
             is PeriodSelection.SpecificYear -> {
                 val start = LocalDate.of(selection.year, 1, 1)
                     .atStartOfDay(zoneId)
@@ -104,6 +112,20 @@ object SpinLogAnalytics {
                 start to end
             }
         }
+    }
+
+    private fun customRangeBounds(selection: PeriodSelection.CustomRange, zoneId: ZoneId): Pair<Long, Long> {
+        val start = selection.first.atStartOfDay(zoneId).toInstant()
+        val nextDay = selection.last.plusDays(1).atStartOfDay(zoneId).toInstant()
+        // Historical backward jumps just after midnight can revisit the last civil day.
+        // Scan a window covering the maximum legal difference in zone offsets. The
+        // exact predicate in matchesFilter discards any extra instants between segments.
+        val candidate = zoneId.rules.nextTransition(nextDay.minusNanos(1))
+        val endExclusive = if (candidate != null &&
+            candidate.instant <= nextDay.plusSeconds(36 * 3600L) &&
+            candidate.dateTimeAfter.toLocalDate() <= selection.last
+        ) selection.last.plusDays(1).atStartOfDay(candidate.offsetAfter).toInstant() else nextDay
+        return start.toEpochMilli() to (endExclusive.toEpochMilli() - 1)
     }
 
     /**
@@ -361,7 +383,10 @@ object SpinLogAnalytics {
         }
 
         val (startMs, endMs) = resolvePeriodBounds(effectiveSelection, archiveLatest, baseFilter.zoneId)
-        val effectiveFilter = baseFilter.copy(startEpochMs = startMs, endEpochMs = endMs)
+        val effectiveFilter = baseFilter.copy(
+            startEpochMs = startMs, endEpochMs = endMs,
+            calendarRange = effectiveSelection as? PeriodSelection.CustomRange
+        )
         val scoped = filterRecords(records, effectiveFilter)
 
         return ArchiveScope(
@@ -763,13 +788,9 @@ object SpinLogAnalytics {
         val rediscoveryTracks = if (archiveLatest == null) {
             emptyList()
         } else {
-            val fullArchiveFilter = baseFilter.copy(startEpochMs = null, endEpochMs = null)
+            val fullArchiveFilter = baseFilter.withoutPeriod()
             val archiveFiltered = filterRecords(records, fullArchiveFilter)
-            val fullArchiveMediaAllDurationsFilter = baseFilter.copy(
-                minMsPlayed = 0L,
-                startEpochMs = null,
-                endEpochMs = null
-            )
+            val fullArchiveMediaAllDurationsFilter = baseFilter.withoutPeriod().copy(minMsPlayed = 0L)
             val lastPlayedAcrossAllDurations = HashMap<String, Long>()
             for (r in filterRecords(records, fullArchiveMediaAllDurationsFilter)) {
                 val key = r.stableItemKey

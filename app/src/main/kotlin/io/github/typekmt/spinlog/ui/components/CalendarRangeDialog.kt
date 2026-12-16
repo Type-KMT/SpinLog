@@ -62,7 +62,7 @@ internal fun CalendarRangeDialog(
         val b = CalendarRangeCompare.parse(bStart, bEnd)
         if (a != null && b != null) CalendarRangeCompare.Request(a, b) else null
     }
-    val viewingFilter = filter.copy(startEpochMs = null, endEpochMs = null)
+    val viewingFilter = filter.withoutPeriod()
     AlertDialog(
         onDismissRequest = onClose,
         title = { Text("期間を比べる") },

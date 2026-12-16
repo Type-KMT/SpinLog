@@ -337,7 +337,7 @@ class MainViewModel internal constructor(
                 deepDiveTarget = activeTarget,
                 deepDiveReport = deepDiveReport,
                 insights = insights,
-                archiveMonths = archive.observedMonths(deepDiveReport?.effectiveFilter ?: report.effectiveFilter),
+                archiveMonths = archive.observedMonths(deepDiveReport?.effectiveFilter ?: report.effectiveFilter) { ctx.ensureActive() },
                 aliasPresentation = presentation
             )
         }
