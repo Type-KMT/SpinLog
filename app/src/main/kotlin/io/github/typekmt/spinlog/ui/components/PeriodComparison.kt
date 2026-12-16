@@ -36,6 +36,13 @@ internal fun PeriodComparison(
     val b = remember(current, filter) { current.comparisonReading(filter) }
     val type = MaterialTheme.typography
     val colors = MaterialTheme.colorScheme
+    val canCompare = remember(entries, filter) {
+        entries.asSequence().filter { it.comparisonReading(filter) != null }.take(2).count() == 2
+    }
+    if (!canCompare) {
+        Text("比較には記録のある月が2つ必要です。", style = type.bodySmall)
+        return
+    }
     if (baseline == null || a == null) {
         if (b == null) {
             Text("記録がある月を選ぶと、別の月と比較できます。", style = type.bodySmall)
