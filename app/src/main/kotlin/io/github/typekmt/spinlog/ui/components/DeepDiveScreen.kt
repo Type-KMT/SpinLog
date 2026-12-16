@@ -1,32 +1,32 @@
 package io.github.typekmt.spinlog.ui.components
 
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Album
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Person
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -34,21 +34,24 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.typekmt.spinlog.core.model.DeepDiveReport
 import io.github.typekmt.spinlog.core.model.DeepDiveTarget
@@ -58,59 +61,70 @@ import io.github.typekmt.spinlog.core.model.SpotifyLinkScope
 import io.github.typekmt.spinlog.core.model.SpotifyLinks
 import io.github.typekmt.spinlog.ui.ArtworkUiState
 import java.time.Instant
-import java.time.ZoneId
+import java.time.YearMonth
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 private val PLAY_DATE_TIME_FORMATTER: DateTimeFormatter =
-    DateTimeFormatter.ofPattern("yyyy/MM/dd HH:mm", Locale.US)
+    DateTimeFormatter.ofPattern("uuuu/MM/dd HH:mm", Locale.US)
 
-private val PLAY_DATE_FORMATTER: DateTimeFormatter =
-    DateTimeFormatter.ofPattern("yyyy/MM/dd", Locale.US)
+private fun DeepDiveTarget.pageSlot(): String = when (this) {
+    is DeepDiveTarget.Artist -> "artist"
+    is DeepDiveTarget.Album -> "album"
+    is DeepDiveTarget.Track -> "track"
+}
 
 @Composable
 fun DeepDiveContent(
     report: DeepDiveReport,
     archiveEarliestEpochMs: Long?,
     archiveLatestEpochMs: Long?,
+    archiveMonths: Set<YearMonth>,
     sortMetric: RankingSortMetric,
     privacySettings: PrivacySettings,
     artworkState: ArtworkUiState,
     onRequestArtwork: (String?) -> Unit,
     onOpenDeepDive: (DeepDiveTarget) -> Unit,
+    onOpenDataSettings: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    var showYearlyTrend by rememberSaveable { mutableStateOf(false) }
-
-    // On-demand artwork request: strictly invoked only when user opted in
+    // When opted in, the repository can still serve a validated local image in offline mode.
     LaunchedEffect(report.primarySpotifyUri, privacySettings.oEmbedArtworkOptIn, privacySettings.offlineOnlyMode) {
         if (privacySettings.oEmbedArtworkOptIn && report.primarySpotifyUri != null) {
             onRequestArtwork(report.primarySpotifyUri)
         }
     }
 
-    val scopeCaption = formatPeriodScopeCaption(
-        periodSelection = report.periodSelection,
-        effectiveFilter = report.effectiveFilter,
-        archiveEarliestEpochMs = archiveEarliestEpochMs,
-        archiveLatestEpochMs = archiveLatestEpochMs
-    )
-    val deepLink = SpotifyLinks.parse(report.primarySpotifyUri)
-
-    LazyColumn(
-        modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
-    ) {
-        // Hero card with optional cached oEmbed artwork & Spotify deep link
-        item {
-            DeepDiveHeroCard(
+    // Artist → album → track only descends. Keep the parent's list and chart on back,
+    // but never give a newly opened child the previous child's position or selection.
+    val pages = rememberSaveableStateHolder()
+    pages.SaveableStateProvider(report.target.pageSlot()) {
+        DetailList(
+            report = report,
+            archiveEarliestEpochMs = archiveEarliestEpochMs,
+            archiveLatestEpochMs = archiveLatestEpochMs,
+            archiveMonths = archiveMonths,
+            sortMetric = sortMetric,
+            modifier = modifier,
+            onOpenDeepDive = { target ->
+                pages.removeState(target.pageSlot())
+                onOpenDeepDive(target)
+            }
+        ) {
+            DetailCover(
                 report = report,
-                scopeCaption = scopeCaption,
-                hasSpotifyLink = deepLink != null,
-                privacySettings = privacySettings,
-                artworkState = artworkState,
+                scopeCaption = formatPeriodScopeCaption(
+                    report.periodSelection, report.effectiveFilter,
+                    archiveEarliestEpochMs, archiveLatestEpochMs
+                ),
+                artworkState = artworkState
+            )
+            ArtworkControls(
+                report = report,
+                privacy = privacySettings,
+                artwork = artworkState,
+                onOpenDataSettings = onOpenDataSettings,
                 onOpenSpotify = {
                     openInSpotify(
                         context = context,
@@ -121,119 +135,73 @@ fun DeepDiveContent(
                 onRetryArtwork = { onRequestArtwork(report.primarySpotifyUri) }
             )
         }
+    }
+}
 
-        // Key metrics
-        item {
-            val summary = report.summary
-            val firstText = report.firstPlayedEpochMs?.let {
-                PLAY_DATE_FORMATTER.format(Instant.ofEpochMilli(it).atZone(ZoneId.systemDefault()))
-            } ?: "-"
-            val lastText = report.lastPlayedEpochMs?.let {
-                PLAY_DATE_FORMATTER.format(Instant.ofEpochMilli(it).atZone(ZoneId.systemDefault()))
-            } ?: "-"
-            val skipText = summary.skipRate?.let {
-                String.format(Locale.US, "%.1f%%", it * 100.0)
-            } ?: "不明"
-
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = MaterialTheme.shapes.large,
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-                )
-            ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Text(
-                        text = "聴取サマリー",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        MiniStatTile(
-                            label = "総再生時間",
-                            value = formatHours(summary.totalMsPlayed),
-                            modifier = Modifier.weight(1f)
-                        )
-                        MiniStatTile(
-                            label = "再生回数",
-                            value = String.format(Locale.US, "%,d回", summary.totalPlays),
-                            modifier = Modifier.weight(1f)
-                        )
-                        MiniStatTile(
-                            label = "スキップ率",
-                            value = skipText,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        MiniStatTile(
-                            label = "期間内の初再生",
-                            value = firstText,
-                            modifier = Modifier.weight(1f)
-                        )
-                        MiniStatTile(
-                            label = "期間内の最新再生",
-                            value = lastText,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
-            }
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DetailList(
+    report: DeepDiveReport,
+    archiveEarliestEpochMs: Long?,
+    archiveLatestEpochMs: Long?,
+    archiveMonths: Set<YearMonth>,
+    sortMetric: RankingSortMetric,
+    modifier: Modifier,
+    onOpenDeepDive: (DeepDiveTarget) -> Unit,
+    header: @Composable () -> Unit
+) {
+    val scopeKey = report.effectiveFilter to report.target
+    var showYearlyTrend by rememberSaveable(scopeKey) { mutableStateOf(false) }
+    LazyColumn(
+        modifier = modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        item(key = "cover") {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) { header() }
         }
 
-        // Trend chart (Monthly / Yearly)
-        if (report.monthlyTrends.isNotEmpty() || report.yearlyTrends.isNotEmpty()) {
-            item {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilterChip(
-                            selected = !showYearlyTrend,
-                            onClick = { showYearlyTrend = false },
-                            label = { Text("月別推移") }
-                        )
-                        FilterChip(
-                            selected = showYearlyTrend,
-                            onClick = { showYearlyTrend = true },
-                            label = { Text("年別推移") }
-                        )
-                    }
-                    if (showYearlyTrend) {
-                        TrendBarChartCard(
-                            title = "年別推移（全${report.yearlyTrends.size}年）",
-                            entries = report.yearlyTrends.map {
-                                TrendBarEntry(
-                                    shortLabel = "${it.year}",
-                                    fullLabel = "${it.year}年",
-                                    playCount = it.playCount,
-                                    totalMsPlayed = it.totalMsPlayed
-                                )
-                            },
-                            metric = sortMetric
-                        )
-                    } else {
-                        val recentMonths = report.monthlyTrends.takeLast(12)
-                        TrendBarChartCard(
-                            title = "月別推移（最新${recentMonths.size}か月）",
-                            entries = recentMonths.map {
-                                TrendBarEntry(
-                                    shortLabel = "${it.month}月",
-                                    fullLabel = "${it.year}年${it.month}月",
-                                    playCount = it.playCount,
-                                    totalMsPlayed = it.totalMsPlayed
-                                )
-                            },
-                            metric = sortMetric
-                        )
-                    }
+        // Empty matching data must not remove the period: empty and unobserved months differ.
+        item(key = "trends") {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = !showYearlyTrend,
+                        onClick = { showYearlyTrend = false },
+                        label = { Text("月別推移") }
+                    )
+                    FilterChip(
+                        selected = showYearlyTrend,
+                        onClick = { showYearlyTrend = true },
+                        label = { Text("年別推移") }
+                    )
+                }
+                if (showYearlyTrend) {
+                    TrendBarChartCard(
+                        title = "年別推移（記録のある年）",
+                        entries = report.yearlyTrends.map {
+                            TrendBarEntry(
+                                shortLabel = "${it.year}",
+                                fullLabel = "${it.year}年",
+                                playCount = it.playCount,
+                                totalMsPlayed = it.totalMsPlayed
+                            )
+                        },
+                        metric = sortMetric,
+                        scopeKey = scopeKey
+                    )
+                } else {
+                    val months = calendarTrendEntries(
+                        report.monthlyTrends, report.effectiveFilter,
+                        archiveEarliestEpochMs, archiveLatestEpochMs,
+                        archiveMonths, latestOnly = true
+                    )
+                    TrendBarChartCard(
+                        title = if (months.isEmpty()) "月別推移" else "月別推移（末尾${months.size}か月）",
+                        entries = months,
+                        metric = sortMetric,
+                        scopeKey = scopeKey
+                    )
                 }
             }
         }
@@ -243,7 +211,8 @@ fun DeepDiveContent(
             item {
                 Text(
                     text = "よく聴いた楽曲（Top ${report.topTracks.size}）",
-                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.semantics { heading() },
+                    style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold
                 )
             }
@@ -274,7 +243,8 @@ fun DeepDiveContent(
             item {
                 Text(
                     text = "よく聴いたアルバム（Top ${report.topAlbums.size}）",
-                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.semantics { heading() },
+                    style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold
                 )
             }
@@ -307,241 +277,227 @@ fun DeepDiveContent(
             }
         }
 
-        // Recent plays
-        item {
+        item(key = "recent") {
             Text(
                 text = "最近の再生履歴（${report.recentPlays.size} / ${report.totalMatchingPlays}件）",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold
+                modifier = Modifier.semantics { heading() },
+                style = MaterialTheme.typography.titleLarge
             )
         }
         items(report.recentPlays, key = { "dd-play-${it.recordHash}" }) { record ->
-            val playedAtText = PLAY_DATE_TIME_FORMATTER.format(
-                Instant.ofEpochMilli(record.playedAtEpochMs).atZone(ZoneId.systemDefault())
+            val timestamp = PLAY_DATE_TIME_FORMATTER.format(
+                Instant.ofEpochMilli(record.playedAtEpochMs).atZone(report.effectiveFilter.zoneId)
             )
-            Card(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable {
-                        onOpenDeepDive(
-                            DeepDiveTarget.Track(
-                                itemKey = record.stableItemKey,
-                                displayTitle = record.displayTitle,
-                                displaySubtitle = record.displayCreator
-                            )
-                        )
-                    },
-                shape = MaterialTheme.shapes.medium,
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceContainer
-                )
+            val currentTrack = (report.target as? DeepDiveTarget.Track)?.itemKey == record.stableItemKey
+            val openTrack = if (currentTrack) Modifier else Modifier.clickable(
+                role = Role.Button,
+                onClickLabel = "この記録の詳細を開く"
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                onOpenDeepDive(
+                    DeepDiveTarget.Track(record.stableItemKey, record.displayTitle, record.displayCreator)
+                )
+            }
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = MaterialTheme.shapes.medium,
+                color = MaterialTheme.colorScheme.surfaceContainer
+            ) {
+                Column(
+                    modifier = openTrack.heightIn(min = 48.dp).padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(2.dp)
-                    ) {
-                        Text(
-                            text = record.displayTitle,
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = "$playedAtText ・ ${deviceFamilyLabel(record.deviceFamily)}" +
-                                if (record.skipped == true) " ・ スキップ" else "",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(record.displayTitle, style = MaterialTheme.typography.titleMedium)
                     Text(
-                        text = formatHours(record.msPlayed),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary,
-                        fontWeight = FontWeight.Bold
+                        "$timestamp ・ ${deviceFamilyLabel(record.deviceFamily)}" +
+                            if (record.skipped == true) " ・ スキップ" else "",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        listeningDurationLabel(record.msPlayed),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.primary
                     )
                 }
             }
         }
-
         item { Spacer(modifier = Modifier.height(16.dp)) }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun DeepDiveHeroCard(
+private fun DetailCover(
     report: DeepDiveReport,
     scopeCaption: String?,
-    hasSpotifyLink: Boolean,
-    privacySettings: PrivacySettings,
-    artworkState: ArtworkUiState,
+    artworkState: ArtworkUiState
+) {
+    val (kind, icon) = when (report.target) {
+        is DeepDiveTarget.Artist -> "アーティスト" to Icons.Rounded.Person
+        is DeepDiveTarget.Track -> "楽曲・エピソード" to Icons.Rounded.MusicNote
+        is DeepDiveTarget.Album -> "アルバム" to Icons.Rounded.Album
+    }
+    val link = report.spotifyLinkTarget
+    val representative = link?.scope == SpotifyLinkScope.REPRESENTATIVE_TRACK
+    val summary = report.summary
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(28.dp, 28.dp, 8.dp, 8.dp),
+            color = Cover,
+            contentColor = Page
+        ) {
+            Column(
+                modifier = Modifier.padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    ArtworkThumbnailBox(artworkState, icon, representative)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(kind, color = Ribbon, style = MaterialTheme.typography.labelLarge)
+                        Text(periodSelectionLabel(report.periodSelection), style = MaterialTheme.typography.titleMedium)
+                    }
+                }
+                // Do not constrain long titles to the narrow space alongside the artwork.
+                Text(
+                    report.target.displayTitle,
+                    modifier = Modifier.semantics { heading() },
+                    style = MaterialTheme.typography.headlineMedium
+                )
+                report.target.displaySubtitle?.takeIf { it.isNotBlank() }?.let {
+                    Text(it, style = MaterialTheme.typography.titleLarge)
+                }
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    DetailValue("総再生時間", listeningDurationLabel(summary.totalMsPlayed))
+                    DetailValue("再生回数", String.format(Locale.US, "%,d回", summary.totalPlays))
+                }
+            }
+        }
+
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(8.dp, 8.dp, 28.dp, 28.dp),
+            color = MaterialTheme.colorScheme.secondaryContainer,
+            contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = 18.dp, vertical = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    "この期間・条件での記録",
+                    modifier = Modifier.semantics { heading() },
+                    style = MaterialTheme.typography.titleMedium
+                )
+                scopeCaption?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+                Text(
+                    "${detailFilterCaption(report.effectiveFilter)}  /  ${report.effectiveFilter.zoneId.id}",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                if (summary.totalPlays == 0) {
+                    Text("取り込んだ履歴に該当する記録はありません。")
+                } else {
+                    detailMilestones(report).forEach { point ->
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth().semantics(mergeDescendants = true) {},
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Text(point.label, style = MaterialTheme.typography.titleMedium)
+                            Text(point.timestamp, style = MaterialTheme.typography.bodyLarge)
+                        }
+                    }
+                    Text(skipRateLabel(summary), style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DetailValue(label: String, value: String) {
+    Column(modifier = Modifier.semantics(mergeDescendants = true) {}) {
+        Text(label, color = Ribbon, style = MaterialTheme.typography.labelLarge)
+        Text(value, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ArtworkControls(
+    report: DeepDiveReport,
+    privacy: PrivacySettings,
+    artwork: ArtworkUiState,
+    onOpenDataSettings: () -> Unit,
     onOpenSpotify: () -> Unit,
     onRetryArtwork: () -> Unit
 ) {
-    val (badgeLabel, placeholderIcon) = when (report.target) {
-        is DeepDiveTarget.Artist -> "アーティスト詳細" to Icons.Rounded.Person
-        is DeepDiveTarget.Track -> "楽曲・エピソード詳細" to Icons.Rounded.MusicNote
-        is DeepDiveTarget.Album -> "アルバム詳細" to Icons.Rounded.Album
+    val hasLink = SpotifyLinks.parse(report.primarySpotifyUri) != null
+    val link = report.spotifyLinkTarget
+    val representative = link?.scope == SpotifyLinkScope.REPRESENTATIVE_TRACK
+    val artworkStatus = when {
+        !hasLink -> "対応するSpotifyリンクなし"
+        !privacy.oEmbedArtworkOptIn -> "画像取得オフ"
+        artwork is ArtworkUiState.Ready -> if (artwork.fromCache) "保存済みの画像" else "Spotify oEmbedの画像"
+        artwork is ArtworkUiState.Loading -> "画像を確認中"
+        artwork is ArtworkUiState.Failed -> "画像の取得・検証に失敗"
+        artwork is ArtworkUiState.Unavailable -> "画像なし"
+        artwork is ArtworkUiState.BlockedByPrivacy -> "画像の取得を停止中"
+        else -> "画像未表示"
     }
-    val linkTarget = report.spotifyLinkTarget
-    val isRepresentativeTrack = linkTarget?.scope == SpotifyLinkScope.REPRESENTATIVE_TRACK
-    val repTitle = linkTarget?.representativeTitle
-
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = MaterialTheme.shapes.extraLarge,
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.primaryContainer
-        )
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
-        Column(
-            modifier = Modifier.padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+        if (representative) {
+            Text(
+                "画像とリンクは代表曲「${link?.representativeTitle.orEmpty()}」のものです。" +
+                    "対象内でリンクのある曲のうち、再生回数が最多の曲です。",
+                style = MaterialTheme.typography.bodyMedium
+            )
+        }
+        val linkStatus = when {
+            privacy.offlineOnlyMode -> "オフライン専用・外部リンク停止"
+            hasLink -> "操作時のみSpotifyアプリまたは公式Webを開きます"
+            else -> null
+        }
+        Text(
+            listOfNotNull(artworkStatus, linkStatus).joinToString("  /  "),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(14.dp)
-            ) {
-                ArtworkThumbnailBox(
-                    artworkState = artworkState,
-                    placeholderIcon = placeholderIcon
-                )
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
+            TextButton(onClick = onOpenDataSettings, modifier = Modifier.heightIn(min = 48.dp)) {
+                Text("通信設定")
+            }
+            if (hasLink) {
+                OutlinedButton(
+                    enabled = !privacy.offlineOnlyMode,
+                    onClick = onOpenSpotify,
+                    modifier = Modifier.heightIn(min = 48.dp)
                 ) {
-                    Surface(
-                        shape = RoundedCornerShape(50),
-                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.12f)
-                    ) {
-                        Text(
-                            text = badgeLabel,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-                    Text(
-                        text = report.target.displayTitle,
-                        style = MaterialTheme.typography.headlineSmall,
-                        fontWeight = FontWeight.Black,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
+                    Icon(
+                        Icons.AutoMirrored.Rounded.OpenInNew,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
                     )
-                    if (!report.target.displaySubtitle.isNullOrBlank()) {
-                        Text(
-                            text = report.target.displaySubtitle!!,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
+                    Spacer(Modifier.width(6.dp))
+                    Text(if (representative) "代表曲をSpotifyで開く" else "Spotifyで開く")
                 }
             }
-
-            if (!scopeCaption.isNullOrBlank()) {
-                Text(
-                    text = scopeCaption,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.78f)
-                )
-            }
-
-            // Explicit subject disclosure when using a representative track URI for Artist/Album
-            if (isRepresentativeTrack && !repTitle.isNullOrBlank()) {
-                Text(
-                    text = "※ 履歴データにはアーティスト／アルバム専用URIが含まれないため、画像・外部リンクは最多再生の代表曲「$repTitle」を対象とします。",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.78f)
-                )
-            }
-
-            // Privacy/cache status line
-            val subjectPrefix = if (isRepresentativeTrack && !repTitle.isNullOrBlank()) {
-                "代表曲「$repTitle」のアートワーク"
-            } else {
-                "アートワーク"
-            }
-            val artworkCaption = when (artworkState) {
-                is ArtworkUiState.Ready ->
-                    if (artworkState.fromCache) {
-                        "$subjectPrefix: ローカルキャッシュから表示"
-                    } else {
-                        "$subjectPrefix: Spotify oEmbedから取得・キャッシュ保存済"
-                    }
-                ArtworkUiState.Loading -> "$subjectPrefix を取得中..."
-                ArtworkUiState.Failed -> "$subjectPrefix の取得または検証に失敗しました（プレースホルダー表示）"
-                ArtworkUiState.BlockedByPrivacy ->
-                    if (privacySettings.offlineOnlyMode) {
-                        "オフライン専用モードONのため新規の外部通信は行いません（データタブで変更可能）"
-                    } else {
-                        "アートワーク取得はオプトインOFFです（データタブで有効化できます）"
-                    }
-                ArtworkUiState.Unavailable -> "この項目には有効なSpotify URIがありません"
-                ArtworkUiState.Idle -> null
-            }
-            if (artworkCaption != null) {
-                Text(
-                    text = artworkCaption,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.72f)
-                )
-            }
-
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                if (hasSpotifyLink) {
-                    val buttonLabel = if (isRepresentativeTrack) {
-                        "代表曲をSpotifyで開く"
-                    } else {
-                        "Spotifyで開く"
-                    }
-                    Button(
-                        enabled = !privacySettings.offlineOnlyMode,
-                        onClick = onOpenSpotify
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(buttonLabel)
-                    }
+            if (artwork is ArtworkUiState.Failed && privacy.canFetchExternalArtwork) {
+                TextButton(onClick = onRetryArtwork, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text("画像の取得を再試行")
                 }
-                if (artworkState is ArtworkUiState.Failed && privacySettings.canFetchExternalArtwork) {
-                    OutlinedButton(onClick = onRetryArtwork) {
-                        Text("アートワーク再試行")
-                    }
-                }
-            }
-
-            if (hasSpotifyLink) {
-                val linkHint = if (privacySettings.offlineOnlyMode) {
-                    "オフライン専用モードON中は外部アプリ・Webへの遷移を停止しています。"
-                } else {
-                    "明示操作時のみSpotifyアプリ（未導入時は公式Webページ）を起動します。"
-                }
-                Text(
-                    text = linkHint,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.72f)
-                )
             }
         }
     }
@@ -550,9 +506,10 @@ private fun DeepDiveHeroCard(
 @Composable
 private fun ArtworkThumbnailBox(
     artworkState: ArtworkUiState,
-    placeholderIcon: androidx.compose.ui.graphics.vector.ImageVector
+    placeholderIcon: androidx.compose.ui.graphics.vector.ImageVector,
+    representative: Boolean
 ) {
-    // Bitmap is already validated and downsampled off the main thread by SafeArtworkImageDecoder
+    // The existing repository and decoder remain the only fetch/validation path.
     val imageBitmap = remember(artworkState) {
         if (artworkState is ArtworkUiState.Ready && !artworkState.bitmap.isRecycled) {
             artworkState.bitmap.asImageBitmap()
@@ -560,69 +517,22 @@ private fun ArtworkThumbnailBox(
             null
         }
     }
-
-    Box(
-        modifier = Modifier
-            .size(76.dp)
-            .clip(RoundedCornerShape(18.dp))
-            .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.35f)),
-        contentAlignment = Alignment.Center
-    ) {
-        when {
-            imageBitmap != null -> {
-                Image(
-                    bitmap = imageBitmap,
-                    contentDescription = "アートワーク",
-                    modifier = Modifier.fillMaxSize(),
-                    contentScale = ContentScale.Crop
-                )
+    if (imageBitmap != null) {
+        Image(
+            bitmap = imageBitmap,
+            contentDescription = if (representative) "代表曲のアートワーク" else "アートワーク",
+            modifier = Modifier.size(56.dp),
+            contentScale = ContentScale.Fit
+        )
+    } else {
+        Surface(modifier = Modifier.size(56.dp), shape = CircleShape, color = Ribbon, contentColor = Cover) {
+            Box(contentAlignment = Alignment.Center) {
+                if (artworkState is ArtworkUiState.Loading) {
+                    CircularProgressIndicator(modifier = Modifier.size(26.dp), strokeWidth = 3.dp, color = Cover)
+                } else {
+                    Icon(placeholderIcon, contentDescription = null, modifier = Modifier.size(28.dp))
+                }
             }
-            artworkState is ArtworkUiState.Loading -> {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(28.dp),
-                    strokeWidth = 3.dp,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer
-                )
-            }
-            else -> {
-                Icon(
-                    imageVector = placeholderIcon,
-                    contentDescription = null,
-                    modifier = Modifier.size(34.dp),
-                    tint = MaterialTheme.colorScheme.onPrimaryContainer
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun MiniStatTile(
-    label: String,
-    value: String,
-    modifier: Modifier = Modifier
-) {
-    Surface(
-        modifier = modifier,
-        shape = MaterialTheme.shapes.medium,
-        color = MaterialTheme.colorScheme.surfaceContainerHigh
-    ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp)
-        ) {
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Text(
-                text = value,
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
         }
     }
 }

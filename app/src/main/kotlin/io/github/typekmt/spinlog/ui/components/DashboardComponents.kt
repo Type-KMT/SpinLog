@@ -6,35 +6,50 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
-import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import io.github.typekmt.spinlog.core.model.AnalyticsFilter
 import io.github.typekmt.spinlog.core.model.DeviceFamily
 import io.github.typekmt.spinlog.core.model.DeviceShareRow
@@ -156,25 +171,36 @@ fun PeriodSelectorStrip(
         availableYears.forEach { add(PeriodSelection.SpecificYear(it)) }
     }
 
+    val selectedIndex = options.indexOf(selected).coerceAtLeast(0)
+    val strip = rememberLazyListState(initialFirstVisibleItemIndex = selectedIndex)
+    LaunchedEffect(selectedIndex, selected) {
+        val layout = strip.layoutInfo
+        val cell = layout.visibleItemsInfo.firstOrNull { it.index == selectedIndex }
+        if (cell == null || cell.offset < 0 || cell.offset + cell.size > layout.viewportEndOffset) {
+            strip.scrollToItem(selectedIndex)
+        }
+    }
     Column(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        LazyRow(
+            state = strip,
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            options.forEach { option ->
+            itemsIndexed(options, key = { _, option -> periodSelectionLabel(option) }) { _, option ->
                 val isSelected = option == selected
                 FilterChip(
                     selected = isSelected,
                     onClick = { onSelect(option) },
-                    shape = RoundedCornerShape(50),
+                    shape = if (isSelected) RoundedCornerShape(50) else RoundedCornerShape(10.dp),
+                    leadingIcon = if (isSelected) {
+                        { Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onPrimary) }
+                    } else null,
                     colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                        selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
+                        selectedContainerColor = MaterialTheme.colorScheme.primary,
+                        selectedLabelColor = MaterialTheme.colorScheme.onPrimary
                     ),
                     label = {
                         Text(
@@ -188,7 +214,7 @@ fun PeriodSelectorStrip(
         if (!scopeCaption.isNullOrBlank()) {
             Text(
                 text = scopeCaption,
-                style = MaterialTheme.typography.labelSmall,
+                style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
@@ -214,22 +240,26 @@ fun FilterChipRow(
             selected = onlyOver30s,
             onClick = { onToggleMin30s(!onlyOver30s) },
             shape = RoundedCornerShape(50),
-            label = { Text("30秒以上のみ") }
+            label = { Text(if (onlyOver30s) "✓ 30秒以上のみ" else "30秒以上のみ") }
         )
         FilterChip(
             selected = filter.includePodcasts,
             onClick = { onTogglePodcasts(!filter.includePodcasts) },
             shape = RoundedCornerShape(50),
-            label = { Text("ポッドキャスト含む") }
+            label = { Text(if (filter.includePodcasts) "✓ ポッドキャスト含む" else "ポッドキャスト含む") }
         )
         FilterChip(
             selected = filter.includeVideoTracks,
             onClick = { onToggleVideoTracks(!filter.includeVideoTracks) },
             shape = RoundedCornerShape(50),
-            label = { Text("動画トラック含む") }
+            label = { Text(if (filter.includeVideoTracks) "✓ 動画トラック含む" else "動画トラック含む") }
         )
     }
 }
+
+internal val Cover = Color(0xFF113E3C)
+internal val Page = Color(0xFFF7F6F0)
+internal val Ribbon = Color(0xFFFFE48C)
 
 @Composable
 fun HeroSummaryCard(
@@ -238,66 +268,92 @@ fun HeroSummaryCard(
     scopeCaption: String?,
     modifier: Modifier = Modifier
 ) {
-    Card(
+    Surface(
         modifier = modifier.fillMaxWidth(),
-        shape = MaterialTheme.shapes.extraLarge,
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.primaryContainer
-        )
+        shape = RoundedCornerShape(28.dp, 28.dp, 8.dp, 8.dp),
+        color = Cover,
+        contentColor = Page
     ) {
         Column(
-            modifier = Modifier.padding(22.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 18.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Surface(
-                shape = RoundedCornerShape(50),
-                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.2f)
-            ) {
-                Text(
-                    text = periodSelectionLabel(periodSelection),
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer
-                )
-            }
-
-            if (!scopeCaption.isNullOrBlank()) {
-                Text(
-                    text = scopeCaption,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
-                )
-            }
-
             Text(
-                text = String.format(Locale.US, "%,.1f 時間", summary.totalHours),
-                style = MaterialTheme.typography.displaySmall,
-                color = MaterialTheme.colorScheme.onPrimaryContainer
+                text = "${periodSelectionLabel(periodSelection)}の再生時間",
+                modifier = Modifier.semantics { heading() },
+                style = MaterialTheme.typography.titleMedium,
+                color = Ribbon
             )
-
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = String.format(Locale.US, "%,d 回再生", summary.totalPlays),
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer
-                )
-                summary.skipRate?.let { rate ->
-                    Surface(
-                        shape = RoundedCornerShape(50),
-                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.35f)
-                    ) {
-                        Text(
-                            text = String.format(Locale.US, "スキップ率 %.1f%%", rate * 100.0),
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer
-                        )
-                    }
-                }
+            Text(
+                text = listeningDurationLabel(summary.totalMsPlayed),
+                style = MaterialTheme.typography.displaySmall.copy(fontSize = 32.sp, lineHeight = 40.sp)
+            )
+            Text(
+                text = String.format(Locale.US, "%,d 回再生", summary.totalPlays),
+                style = MaterialTheme.typography.headlineSmall.copy(fontSize = 24.sp, lineHeight = 32.sp)
+            )
+            if (!scopeCaption.isNullOrBlank()) {
+                Text(text = scopeCaption, style = MaterialTheme.typography.bodyMedium)
             }
+            if (summary.totalPlays == 0) {
+                Text("取り込んだ履歴に条件と合う記録がありません。", style = MaterialTheme.typography.bodyMedium)
+            } else {
+                Text(text = skipRateLabel(summary), style = MaterialTheme.typography.bodyMedium)
+            }
+        }
+    }
+}
+
+/** Use the already sorted first item, including videos/episodes if the filter permits them. */
+@Composable
+internal fun ListeningBookmark(
+    item: RankedItem,
+    sortMetric: RankingSortMetric,
+    onClick: () -> Unit
+) {
+    Surface(
+        onClick = onClick,
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(8.dp, 8.dp, 28.dp, 28.dp),
+        color = MaterialTheme.colorScheme.tertiaryContainer,
+        contentColor = MaterialTheme.colorScheme.onTertiaryContainer
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            val basis = if (sortMetric == RankingSortMetric.BY_TIME) "再生時間順" else "再生回数順"
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                // Decorative record. No imagery or lookup derived from the artist/track identity.
+                Canvas(Modifier.size(30.dp)) {
+                    drawCircle(Cover)
+                    drawCircle(Page.copy(alpha = 0.45f), size.minDimension * 0.36f, style = Stroke(1.dp.toPx()))
+                    drawCircle(Ribbon, size.minDimension * 0.20f)
+                    drawCircle(Cover, 1.5.dp.toPx())
+                }
+                Text(
+                    "音のしおり  /  $basis 1位",
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.labelLarge
+                )
+                Icon(Icons.AutoMirrored.Rounded.ArrowForward, contentDescription = "詳細を開く")
+            }
+            Text(
+                item.title,
+                style = MaterialTheme.typography.headlineSmall,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis
+            )
+            item.subtitle?.takeIf { it.isNotBlank() }?.let {
+                Text(it, style = MaterialTheme.typography.bodyLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+            Text(
+                text = rankingValueLabels(item, sortMetric).let { "${it.first}  ·  ${it.second}" },
+                style = MaterialTheme.typography.titleMedium
+            )
         }
     }
 }
@@ -307,82 +363,47 @@ fun MetricStatGrid(
     summary: SummaryStats,
     modifier: Modifier = Modifier
 ) {
-    val avgPlayMs = if (summary.totalPlays > 0) summary.totalMsPlayed / summary.totalPlays else 0L
-    Column(
-        modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            SmallMetricCard(
-                label = "ユニーク曲数",
-                value = String.format(Locale.US, "%,d", summary.uniqueTitles),
-                accent = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.weight(1f)
-            )
-            SmallMetricCard(
-                label = "アーティスト",
-                value = String.format(Locale.US, "%,d", summary.uniqueCreators),
-                accent = MaterialTheme.colorScheme.secondary,
-                modifier = Modifier.weight(1f)
-            )
+    val metrics = listOf(
+        "タイトル数" to String.format(Locale.US, "%,d", summary.uniqueTitles),
+        "アーティスト数" to String.format(Locale.US, "%,d", summary.uniqueCreators),
+        "アルバム数" to String.format(Locale.US, "%,d", summary.uniqueAlbums),
+        "平均再生時間" to if (summary.totalPlays > 0) {
+            listeningDurationLabel(summary.totalMsPlayed / summary.totalPlays)
+        } else {
+            "対象なし"
         }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            SmallMetricCard(
-                label = "アルバム",
-                value = String.format(Locale.US, "%,d", summary.uniqueAlbums),
-                accent = MaterialTheme.colorScheme.tertiary,
-                modifier = Modifier.weight(1f)
-            )
-            SmallMetricCard(
-                label = "平均再生時間",
-                value = formatDurationMinutes(avgPlayMs),
-                accent = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.weight(1f)
-            )
+    )
+    BoxWithConstraints(modifier.fillMaxWidth()) {
+        val columns = if (maxWidth / LocalDensity.current.fontScale < 320.dp) 1 else 2
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            metrics.chunked(columns).forEach { line ->
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    line.forEach { (label, value) ->
+                        Surface(
+                            modifier = Modifier.weight(1f).semantics(mergeDescendants = true) {},
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(label, style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    value,
+                                    style = MaterialTheme.typography.titleLarge,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
 
-@Composable
-private fun SmallMetricCard(
-    label: String,
-    value: String,
-    accent: Color,
-    modifier: Modifier = Modifier
-) {
-    Card(
-        modifier = modifier,
-        shape = MaterialTheme.shapes.large,
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
-        )
-    ) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Text(
-                text = value,
-                style = MaterialTheme.typography.headlineSmall,
-                color = accent,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-    }
-}
-
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun DeviceBreakdownCard(
     shares: List<DeviceShareRow>,
@@ -445,10 +466,10 @@ fun DeviceBreakdownCard(
 
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 shares.forEachIndexed { idx, item ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth().semantics(mergeDescendants = true) {},
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -469,13 +490,13 @@ fun DeviceBreakdownCard(
                         val share = item.timeShare
                         val detailText = if (share != null) {
                             val pct = share * 100.0
-                            String.format(Locale.US, "%s（%.1f%%・%,d回）", formatHours(item.totalMsPlayed), pct, item.playCount)
+                            String.format(Locale.US, "%s（%.1f%%・%,d回）", listeningDurationLabel(item.totalMsPlayed), pct, item.playCount)
                         } else {
                             String.format(Locale.US, "0分（割合なし・%,d回）", item.playCount)
                         }
                         Text(
                             text = detailText,
-                            style = MaterialTheme.typography.bodySmall,
+                            style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
@@ -485,6 +506,7 @@ fun DeviceBreakdownCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun RankingRowCard(
     rank: Int,
@@ -503,107 +525,77 @@ fun RankingRowCard(
     } else {
         0f
     }
-
-    val badgeContainer = when (rank) {
-        1 -> MaterialTheme.colorScheme.primary
-        2 -> MaterialTheme.colorScheme.secondary
-        3 -> MaterialTheme.colorScheme.tertiary
-        else -> MaterialTheme.colorScheme.surfaceContainerHighest
-    }
-    val badgeContent = when (rank) {
-        1 -> MaterialTheme.colorScheme.onPrimary
-        2 -> MaterialTheme.colorScheme.onSecondary
-        3 -> MaterialTheme.colorScheme.onTertiary
-        else -> MaterialTheme.colorScheme.onSurfaceVariant
-    }
-
-    val cardModifier = if (onClick != null) {
-        modifier.fillMaxWidth().clickable(onClick = onClick)
+    val (firstValue, secondValue) = rankingValueLabels(item, sortMetric)
+    val shape = RoundedCornerShape(18.dp)
+    val tap = if (onClick != null) {
+        Modifier.clickable(onClickLabel = "詳細を開く", role = Role.Button, onClick = onClick)
     } else {
-        modifier.fillMaxWidth()
+        Modifier
     }
-    Card(
-        modifier = cardModifier,
-        shape = MaterialTheme.shapes.medium,
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainer
-        )
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(MaterialTheme.colorScheme.surfaceContainer)
+            .then(tap)
+            .padding(horizontal = 12.dp, vertical = 14.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically
+        Surface(
+            shape = RoundedCornerShape(8.dp, 8.dp, 18.dp, 18.dp),
+            color = if (rank <= 3) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh,
+            contentColor = if (rank <= 3) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
         ) {
-            Box(
-                modifier = Modifier
-                    .size(34.dp)
-                    .clip(CircleShape)
-                    .background(badgeContainer),
-                contentAlignment = Alignment.Center
-            ) {
+            Box(modifier = Modifier.widthIn(min = 36.dp).padding(6.dp), contentAlignment = Alignment.Center) {
                 Text(
                     text = "$rank",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.ExtraBold,
-                    color = badgeContent
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.ExtraBold
                 )
             }
-
-            Spacer(modifier = Modifier.width(12.dp))
-
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
+        }
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(
+                text = item.title,
+                style = MaterialTheme.typography.titleLarge.copy(fontSize = 18.sp),
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis
+            )
+            item.subtitle?.takeIf { it.isNotBlank() }?.let {
                 Text(
-                    text = item.title,
-                    style = MaterialTheme.typography.titleSmall,
-                    maxLines = 1,
+                    text = it,
+                    style = MaterialTheme.typography.bodyLarge.copy(fontSize = 15.sp),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
-                if (!item.subtitle.isNullOrBlank()) {
-                    Text(
-                        text = item.subtitle!!,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                LinearProgressIndicator(
-                    progress = { progress },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(6.dp)
-                        .clip(RoundedCornerShape(50)),
-                    color = if (rank <= 3) badgeContainer else MaterialTheme.colorScheme.primary,
-                    trackColor = MaterialTheme.colorScheme.surfaceContainerHighest
-                )
             }
-
-            Spacer(modifier = Modifier.width(12.dp))
-
-            Column(horizontalAlignment = Alignment.End) {
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
                 Text(
-                    text = if (sortMetric == RankingSortMetric.BY_TIME) {
-                        formatHours(item.totalMsPlayed)
-                    } else {
-                        String.format(Locale.US, "%,d回", item.playCount)
-                    },
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.Bold,
+                    text = firstValue,
+                    style = MaterialTheme.typography.titleMedium,
                     color = MaterialTheme.colorScheme.primary
                 )
                 Text(
-                    text = if (sortMetric == RankingSortMetric.BY_TIME) {
-                        String.format(Locale.US, "%,d回", item.playCount)
-                    } else {
-                        formatHours(item.totalMsPlayed)
-                    },
-                    style = MaterialTheme.typography.labelSmall,
+                    text = secondValue,
+                    style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+            }
+            // Secondary comparison only. The actual rank and both values are always readable.
+            Box(
+                Modifier.fillMaxWidth().height(3.dp).clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+            ) {
+                if (progress > 0f) {
+                    Box(Modifier.fillMaxWidth(progress).height(3.dp).background(MaterialTheme.colorScheme.primary))
+                }
             }
         }
     }

@@ -6,6 +6,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -14,8 +16,11 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.History
@@ -47,14 +52,20 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.typekmt.spinlog.core.model.DeepDiveTarget
@@ -66,6 +77,7 @@ import io.github.typekmt.spinlog.ui.components.DeviceBreakdownCard
 import io.github.typekmt.spinlog.ui.components.TimelineTabContent
 import io.github.typekmt.spinlog.ui.components.FilterChipRow
 import io.github.typekmt.spinlog.ui.components.HeroSummaryCard
+import io.github.typekmt.spinlog.ui.components.ListeningBookmark
 import io.github.typekmt.spinlog.ui.components.ListeningClockCard
 import io.github.typekmt.spinlog.ui.components.LowSkipFavoritesCard
 import io.github.typekmt.spinlog.ui.components.RediscoveryCard
@@ -75,7 +87,7 @@ import io.github.typekmt.spinlog.ui.components.PeriodSelectorStrip
 import io.github.typekmt.spinlog.ui.components.RankingRowCard
 import io.github.typekmt.spinlog.ui.components.TrendBarChartCard
 import io.github.typekmt.spinlog.ui.components.TrendBarEntry
-import io.github.typekmt.spinlog.ui.components.formatHours
+import io.github.typekmt.spinlog.ui.components.calendarTrendEntries
 import io.github.typekmt.spinlog.ui.components.formatPeriodScopeCaption
 import java.time.Instant
 import java.time.ZoneId
@@ -160,9 +172,18 @@ fun MainScreen(viewModel: MainViewModel) {
     var showWrappedExportDialog by remember { mutableStateOf(false) }
     val isBusy = state.isBusy
     val branch = resolveMainScreenBranch(state, selectedTab)
+    // A different dataset window must not restore one of its old scroll/selection slots.
+    val tabState = key(state.periodSelection, state.filter) { rememberSaveableStateHolder() }
+    var showDetailSettings by remember(state.deepDiveTarget) { mutableStateOf(false) }
+    var hadRecords by remember { mutableStateOf(false) }
 
     // When batches exist with 0 valid playback records, open Data tab so results, history, and reset are immediately reachable
     LaunchedEffect(state.hasAnyRecords, state.hasImportBatches) {
+        if (hadRecords && !state.hasAnyRecords) {
+            MainTab.entries.forEach { tabState.removeState(it.name) }
+            selectedTab = MainTab.OVERVIEW
+        }
+        hadRecords = state.hasAnyRecords
         if (!state.hasAnyRecords && state.hasImportBatches) {
             selectedTab = MainTab.DATA
         }
@@ -198,7 +219,7 @@ fun MainScreen(viewModel: MainViewModel) {
 
     val activeDeepDive = state.deepDiveReport
     BackHandler(enabled = state.deepDiveTarget != null) {
-        viewModel.navigateBackFromDeepDive()
+        if (showDetailSettings) showDetailSettings = false else viewModel.navigateBackFromDeepDive()
     }
 
     val privacyBadgeText = when {
@@ -216,7 +237,8 @@ fun MainScreen(viewModel: MainViewModel) {
                             text = activeDeepDive.target.displayTitle,
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
-                            maxLines = 1
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     },
                     navigationIcon = {
@@ -237,6 +259,9 @@ fun MainScreen(viewModel: MainViewModel) {
                         ) {
                             Text(
                                 text = "SpinLog",
+                                modifier = Modifier.weight(1f, fill = false),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                                 style = MaterialTheme.typography.titleLarge,
                                 fontWeight = FontWeight.Black
                             )
@@ -263,8 +288,8 @@ fun MainScreen(viewModel: MainViewModel) {
                         NavigationBarItem(
                             selected = selectedTab == tab,
                             onClick = { selectedTab = tab },
-                            icon = { Icon(imageVector = tab.icon, contentDescription = tab.label) },
-                            label = { Text(tab.label) }
+                            icon = { Icon(imageVector = tab.icon, contentDescription = null) },
+                            label = { Text(if (tab == MainTab.RANKINGS) "順位" else tab.label) }
                         )
                     }
                 }
@@ -274,6 +299,8 @@ fun MainScreen(viewModel: MainViewModel) {
         if (branch.surface == MainScreenSurface.DEEP_DIVE && activeDeepDive != null) {
             DeepDiveContent(
                 report = activeDeepDive,
+                onOpenDataSettings = { showDetailSettings = true },
+                archiveMonths = state.archiveMonths,
                 archiveEarliestEpochMs = state.archiveEarliestEpochMs,
                 archiveLatestEpochMs = state.archiveLatestEpochMs,
                 sortMetric = state.rankingSortMetric,
@@ -298,110 +325,141 @@ fun MainScreen(viewModel: MainViewModel) {
                     .padding(innerPadding)
             )
         } else {
-            when (selectedTab) {
-                MainTab.OVERVIEW -> {
-                    if (!state.hasAnyRecords) {
-                        NoRecordsWithBatchesCard(
-                            onOpenData = { selectedTab = MainTab.DATA },
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(innerPadding)
-                        )
-                    } else {
-                        OverviewTabContent(
-                            state = state,
-                            viewModel = viewModel,
-                            onOpenArtistRankings = {
-                                viewModel.selectRankingCategory(RankingCategory.ARTISTS)
-                                selectedTab = MainTab.RANKINGS
-                            },
-                            onOpenTrends = { selectedTab = MainTab.TRENDS },
-                            onExportWrapped = requestWrappedExport,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(innerPadding)
-                        )
+            // Only a stable tab name is used as a key, never item identities or search queries.
+            tabState.SaveableStateProvider(selectedTab.name) {
+                when (selectedTab) {
+                    MainTab.OVERVIEW -> {
+                        if (!state.hasAnyRecords) {
+                            NoRecordsWithBatchesCard(
+                                onOpenData = { selectedTab = MainTab.DATA },
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(innerPadding)
+                            )
+                        } else {
+                            OverviewTabContent(
+                                state = state,
+                                viewModel = viewModel,
+                                onOpenArtistRankings = {
+                                    viewModel.selectRankingCategory(RankingCategory.ARTISTS)
+                                    selectedTab = MainTab.RANKINGS
+                                },
+                                onOpenTrends = {
+                                    trendGranularity = TrendGranularity.MONTHLY
+                                    selectedTab = MainTab.TRENDS
+                                },
+                                onExportWrapped = requestWrappedExport,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(innerPadding)
+                            )
+                        }
                     }
-                }
-                MainTab.TRENDS -> {
-                    if (!state.hasAnyRecords) {
-                        NoRecordsWithBatchesCard(
-                            onOpenData = { selectedTab = MainTab.DATA },
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(innerPadding)
-                        )
-                    } else {
-                        TrendsTabContent(
-                            state = state,
-                            viewModel = viewModel,
-                            granularity = trendGranularity,
-                            onGranularityChange = { trendGranularity = it },
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(innerPadding)
-                        )
+                    MainTab.TRENDS -> {
+                        if (!state.hasAnyRecords) {
+                            NoRecordsWithBatchesCard(
+                                onOpenData = { selectedTab = MainTab.DATA },
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(innerPadding)
+                            )
+                        } else {
+                            TrendsTabContent(
+                                state = state,
+                                viewModel = viewModel,
+                                granularity = trendGranularity,
+                                onGranularityChange = { trendGranularity = it },
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(innerPadding)
+                            )
+                        }
                     }
-                }
-                MainTab.RANKINGS -> {
-                    if (!state.hasAnyRecords) {
-                        NoRecordsWithBatchesCard(
-                            onOpenData = { selectedTab = MainTab.DATA },
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(innerPadding)
-                        )
-                    } else {
-                        RankingsTabContent(
-                            state = state,
-                            viewModel = viewModel,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(innerPadding)
-                        )
+                    MainTab.RANKINGS -> {
+                        if (!state.hasAnyRecords) {
+                            NoRecordsWithBatchesCard(
+                                onOpenData = { selectedTab = MainTab.DATA },
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(innerPadding)
+                            )
+                        } else {
+                            RankingsTabContent(
+                                state = state,
+                                viewModel = viewModel,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(innerPadding)
+                            )
+                        }
                     }
-                }
-                MainTab.TIMELINE -> {
-                    if (!state.hasAnyRecords) {
-                        NoRecordsWithBatchesCard(
-                            onOpenData = { selectedTab = MainTab.DATA },
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(innerPadding)
-                        )
-                    } else {
-                        TimelineTabContent(
-                            state = state,
-                            onSelectPeriod = viewModel::selectPeriod,
-                            onToggle30s = viewModel::toggleMinDuration30s,
-                            onTogglePodcasts = viewModel::toggleIncludePodcasts,
-                            onToggleVideos = viewModel::toggleIncludeVideoTracks,
-                            onSearchChange = viewModel::updateTimelineSearch,
-                            onSelectDevice = viewModel::selectTimelineDevice,
-                            onToggleOnlySkipped = viewModel::toggleTimelineOnlySkipped,
-                            onToggleSortNewestFirst = viewModel::toggleTimelineSortNewestFirst,
-                            onLoadMore = viewModel::loadMoreTimeline,
-                            onOpenDeepDive = viewModel::openDeepDive,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(innerPadding)
-                        )
+                    MainTab.TIMELINE -> {
+                        if (!state.hasAnyRecords) {
+                            NoRecordsWithBatchesCard(
+                                onOpenData = { selectedTab = MainTab.DATA },
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(innerPadding)
+                            )
+                        } else {
+                            TimelineTabContent(
+                                state = state,
+                                onSelectPeriod = viewModel::selectPeriod,
+                                onToggle30s = viewModel::toggleMinDuration30s,
+                                onTogglePodcasts = viewModel::toggleIncludePodcasts,
+                                onToggleVideos = viewModel::toggleIncludeVideoTracks,
+                                onSearchChange = viewModel::updateTimelineSearch,
+                                onSelectDevice = viewModel::selectTimelineDevice,
+                                onToggleOnlySkipped = viewModel::toggleTimelineOnlySkipped,
+                                onToggleSortNewestFirst = viewModel::toggleTimelineSortNewestFirst,
+                                onLoadMore = viewModel::loadMoreTimeline,
+                                onOpenDeepDive = viewModel::openDeepDive,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(innerPadding)
+                            )
+                        }
                     }
+                    MainTab.DATA -> DataTabContent(
+                        state = state,
+                        isBusy = isBusy,
+                        onImportClick = launchFilePicker,
+                        onResetRequest = { showResetDialog = true },
+                        onToggleOfflineOnly = viewModel::setOfflineOnlyMode,
+                        onToggleOEmbedOptIn = viewModel::setOEmbedArtworkOptIn,
+                        onClearArtworkCache = viewModel::clearArtworkCache,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(innerPadding)
+                    )
                 }
-                MainTab.DATA -> DataTabContent(
-                    state = state,
-                    isBusy = isBusy,
-                    onImportClick = launchFilePicker,
-                    onResetRequest = { showResetDialog = true },
-                    onToggleOfflineOnly = viewModel::setOfflineOnlyMode,
-                    onToggleOEmbedOptIn = viewModel::setOEmbedArtworkOptIn,
-                    onClearArtworkCache = viewModel::clearArtworkCache,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(innerPadding)
-                )
             }
         }
+    }
+
+    if (showDetailSettings && activeDeepDive != null) {
+        AlertDialog(
+            onDismissRequest = { showDetailSettings = false },
+            title = { Text("外部通信設定") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text("オフライン専用を解除して画像取得を許可すると、開いている詳細の画像も取得対象です。")
+                    CommunicationControls(
+                        state = state,
+                        onToggleOfflineOnly = viewModel::setOfflineOnlyMode,
+                        onToggleOEmbedOptIn = viewModel::setOEmbedArtworkOptIn
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showDetailSettings = false }) {
+                    Text("詳細に戻る")
+                }
+            }
+        )
     }
 
     if (showWrappedExportDialog) {
@@ -410,10 +468,12 @@ fun MainScreen(viewModel: MainViewModel) {
             title = { Text("Wrapped PNG を書き出す前に") },
             text = {
                 Text(
-                    "画像は端末内だけでローカル生成され、SpinLog 自身は外部通信を行いません（オフライン専用モードの契約は維持されます）。\n\n" +
+                    "対象：選択期間の集計と最大各5件（曲・アーティスト、${sortLabel(state.rankingSortMetric)}）。\n\n" +
+                        "画像は端末内だけでローカル生成され、SpinLog 自身は外部通信を行いません（オフライン専用モードの契約は維持されます）。\n\n" +
                         "・画像には曲名・アーティスト名・聴取統計が含まれます（IPアドレスやアカウントIDは含まれません）。\n" +
                         "・次の保存先選択（SAF）で Google Drive などのクラウド対応保存先を選ぶと、選択先プロバイダによりクラウド同期される場合があります。\n" +
-                        "・厳密な端末内保存を希望する場合は、端末内ローカルフォルダ（ダウンロード等）を選択してください。"
+                        "・厳密な端末内保存を希望する場合は、端末内ローカルフォルダ（ダウンロード等）を選択してください。",
+                    modifier = Modifier.verticalScroll(rememberScrollState())
                 )
             },
             confirmButton = {
@@ -421,7 +481,8 @@ fun MainScreen(viewModel: MainViewModel) {
                     onClick = {
                         showWrappedExportDialog = false
                         wrappedExportLauncher.launch("spinlog_wrapped.png")
-                    }
+                    },
+                    enabled = !state.isBusy && state.summary != null
                 ) {
                     Text("保存先を選択")
                 }
@@ -438,13 +499,19 @@ fun MainScreen(viewModel: MainViewModel) {
         AlertDialog(
             onDismissRequest = { showResetDialog = false },
             title = { Text("取り込みデータを初期化しますか？") },
-            text = { Text("端末内DBに保存された再生履歴・取り込み履歴およびアートワークキャッシュをすべて削除します。元のZIPファイルや、すでにユーザーが書き出し保存したWrapped PNG画像は削除されません。") },
+            text = {
+                Text(
+                    "端末内DBに保存された再生履歴・取り込み履歴およびアートワークキャッシュをすべて削除します。元のZIPファイルや、すでにユーザーが書き出し保存したWrapped PNG画像は削除されません。",
+                    modifier = Modifier.verticalScroll(rememberScrollState())
+                )
+            },
             confirmButton = {
                 TextButton(
                     onClick = {
                         showResetDialog = false
                         viewModel.clearAllData()
-                    }
+                    },
+                    enabled = !state.isBusy && (state.hasAnyRecords || state.hasImportBatches)
                 ) {
                     Text("初期化する")
                 }
@@ -464,7 +531,7 @@ private fun NoRecordsWithBatchesCard(
     modifier: Modifier = Modifier
 ) {
     Column(
-        modifier = modifier.padding(16.dp),
+        modifier = modifier.verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Card(
@@ -523,12 +590,12 @@ private fun EmptyOnboardingContent(
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Text(
-                        text = "あなたのSpotify再生履歴を\n端末内だけで可視化",
+                        text = "再生履歴から、思い出をひらく",
                         style = MaterialTheme.typography.headlineSmall,
                         color = MaterialTheme.colorScheme.onPrimaryContainer
                     )
                     Text(
-                        text = "Spotify Extended Streaming History の標準ZIP（my_spotify_data.zip）またはJSONを選択してください。IPアドレスは破棄され、外部送信は一切行いません。",
+                        text = "Spotify Extended Streaming History の標準ZIP（my_spotify_data.zip）またはJSONを選択してください。履歴は端末内だけで解析し、履歴に含まれるIPアドレスは保存しません。",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
                     )
@@ -570,6 +637,32 @@ private fun EmptyOnboardingContent(
     }
 }
 
+private fun sortLabel(metric: RankingSortMetric): String =
+    if (metric == RankingSortMetric.BY_TIME) "再生時間順" else "再生回数順"
+
+@Composable
+private fun rememberCalendarEntries(state: MainUiState): List<TrendBarEntry> = remember(
+    state.monthlyTrends, state.filter, state.archiveEarliestEpochMs, state.archiveLatestEpochMs,
+    state.archiveMonths
+) {
+    calendarTrendEntries(
+        state.monthlyTrends, state.filter, state.archiveEarliestEpochMs,
+        state.archiveLatestEpochMs, state.archiveMonths
+    )
+}
+
+@Composable
+private fun rememberYearlyEntries(state: MainUiState): List<TrendBarEntry> = remember(state.yearlyTrends) {
+    state.yearlyTrends.map { bucket ->
+        TrendBarEntry(
+            shortLabel = "${bucket.year}",
+            fullLabel = "${bucket.year}年",
+            playCount = bucket.playCount,
+            totalMsPlayed = bucket.totalMsPlayed
+        )
+    }
+}
+
 @Composable
 private fun OverviewTabContent(
     state: MainUiState,
@@ -608,8 +701,7 @@ private fun OverviewTabContent(
             PeriodSelectorStrip(
                 selected = state.periodSelection,
                 availableYears = state.availableYears,
-                onSelect = viewModel::selectPeriod,
-                scopeCaption = scopeCaption
+                onSelect = viewModel::selectPeriod
             )
         }
 
@@ -624,61 +716,49 @@ private fun OverviewTabContent(
 
         state.summary?.let { summary ->
             item {
-                HeroSummaryCard(
-                    summary = summary,
-                    periodSelection = state.periodSelection,
-                    scopeCaption = scopeCaption
-                )
-            }
-            item {
-                MetricStatGrid(summary = summary)
-            }
-            item {
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = MaterialTheme.shapes.extraLarge,
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.secondaryContainer
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    HeroSummaryCard(
+                        summary = summary,
+                        periodSelection = state.periodSelection,
+                        scopeCaption = scopeCaption
                     )
-                ) {
-                    Column(
-                        modifier = Modifier.padding(18.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    state.topTracks.firstOrNull()?.let { item ->
+                        ListeningBookmark(item, state.rankingSortMetric) {
+                            viewModel.openDeepDive(DeepDiveTarget.Track(item.key, item.title, item.subtitle))
+                        }
+                    }
+                }
+            }
+            item { MetricStatGrid(summary = summary) }
+            item {
+                TrendBarChartCard(
+                    title = "月別の再生時間",
+                    entries = rememberCalendarEntries(state),
+                    metric = RankingSortMetric.BY_TIME,
+                    scopeKey = state.filter
+                )
+                TextButton(onClick = onOpenTrends) { Text("月ごとの内訳とインサイトを見る") }
+            }
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    OutlinedButton(
+                        enabled = !state.isBusy && !state.isExportingWrapped,
+                        onClick = onExportWrapped
                     ) {
-                        Text(
-                            text = "Wrapped シェア画像（端末内生成）",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer
-                        )
-                        Text(
-                            text = "選択中の期間のサマリーと Top 5（曲名・アーティスト名・聴取統計）を端末内だけで PNG 生成します。アプリ自身は外部送信しませんが、クラウド対応の保存先を選ぶと同期され得るため、厳密な端末内保存はローカル保存先をご利用ください。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f)
-                        )
-                        Button(
-                            enabled = !state.isBusy && !state.isExportingWrapped,
-                            onClick = onExportWrapped,
-                            shape = RoundedCornerShape(50)
-                        ) {
-                            Icon(imageVector = Icons.Rounded.Image, contentDescription = null)
-                            Spacer(modifier = Modifier.padding(horizontal = 4.dp))
-                            Text(if (state.isExportingWrapped) "書き出し中…" else "Wrapped PNG を書き出す")
-                        }
-                        state.wrappedExportMessage?.let { msg ->
-                            Text(
-                                text = msg,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                        }
-                        state.wrappedExportError?.let { err ->
-                            Text(
-                                text = err,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.error
-                            )
-                        }
+                        Icon(imageVector = Icons.Rounded.Image, contentDescription = null)
+                        Spacer(modifier = Modifier.padding(horizontal = 4.dp))
+                        Text(if (state.isExportingWrapped) "書き出し中…" else "Wrapped PNG を書き出す")
+                    }
+                    Text(
+                        text = "この期間の集計と曲・アーティスト各上位5件まで（${sortLabel(state.rankingSortMetric)}）を端末内で画像にします。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    state.wrappedExportMessage?.let { msg ->
+                        Text(text = msg, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
+                    }
+                    state.wrappedExportError?.let { err ->
+                        Text(text = err, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
                     }
                 }
             }
@@ -686,29 +766,12 @@ private fun OverviewTabContent(
 
         if (state.yearlyTrends.isNotEmpty()) {
             item {
-                val yearlyEntries = state.yearlyTrends.map { bucket ->
-                    TrendBarEntry(
-                        shortLabel = "${bucket.year}",
-                        fullLabel = "${bucket.year}年",
-                        playCount = bucket.playCount,
-                        totalMsPlayed = bucket.totalMsPlayed
-                    )
-                }
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    TrendBarChartCard(
-                        title = "年別リスニング推移",
-                        entries = yearlyEntries,
-                        metric = RankingSortMetric.BY_TIME
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End
-                    ) {
-                        TextButton(onClick = onOpenTrends) {
-                            Text("月別・詳細推移を見る")
-                        }
-                    }
-                }
+                TrendBarChartCard(
+                    title = "年別の再生時間",
+                    entries = rememberYearlyEntries(state),
+                    metric = RankingSortMetric.BY_TIME,
+                    scopeKey = state.filter
+                )
             }
         }
 
@@ -726,11 +789,12 @@ private fun OverviewTabContent(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "Top 5 アーティスト",
+                        text = "アーティスト上位${state.topArtists.take(5).size}件\n${sortLabel(state.rankingSortMetric)}",
+                        modifier = Modifier.weight(1f).semantics { heading() },
                         style = MaterialTheme.typography.titleMedium
                     )
                     TextButton(onClick = onOpenArtistRankings) {
-                        Text("すべて見る")
+                        Text("順位を見る")
                     }
                 }
             }
@@ -760,6 +824,7 @@ private fun OverviewTabContent(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun TrendsTabContent(
     state: MainUiState,
@@ -775,28 +840,17 @@ private fun TrendsTabContent(
         archiveLatestEpochMs = state.archiveLatestEpochMs
     )
 
-    val entries = remember(state.yearlyTrends, state.monthlyTrends, granularity) {
-        when (granularity) {
-            TrendGranularity.YEARLY -> state.yearlyTrends.map { b ->
-                TrendBarEntry(
-                    shortLabel = "${b.year}",
-                    fullLabel = "${b.year}年",
-                    playCount = b.playCount,
-                    totalMsPlayed = b.totalMsPlayed
-                )
-            }
-            TrendGranularity.MONTHLY -> state.monthlyTrends.map { b ->
-                TrendBarEntry(
-                    shortLabel = String.format(Locale.US, "%02d/%02d", b.year % 100, b.month),
-                    fullLabel = String.format(Locale.US, "%d年%d月", b.year, b.month),
-                    playCount = b.playCount,
-                    totalMsPlayed = b.totalMsPlayed
-                )
-            }
-        }
+    val entries = when (granularity) {
+        TrendGranularity.YEARLY -> rememberYearlyEntries(state)
+        TrendGranularity.MONTHLY -> rememberCalendarEntries(state)
+    }
+    var expanded by rememberSaveable(granularity, state.periodSelection) { mutableStateOf(false) }
+    val listState = rememberSaveable(state.filter, granularity, saver = LazyListState.Saver) {
+        LazyListState()
     }
 
     LazyColumn(
+        state = listState,
         modifier = modifier,
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -811,34 +865,27 @@ private fun TrendsTabContent(
         }
 
         item {
-            Row(
+            FilterChipRow(
+                filter = state.filter,
+                onToggleMin30s = viewModel::toggleMinDuration30s,
+                onTogglePodcasts = viewModel::toggleIncludePodcasts,
+                onToggleVideoTracks = viewModel::toggleIncludeVideoTracks
+            )
+        }
+
+        item {
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                horizontalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TrendGranularity.entries.forEach { g ->
-                        FilterChip(
-                            selected = granularity == g,
-                            onClick = { onGranularityChange(g) },
-                            shape = RoundedCornerShape(50),
-                            label = { Text(g.label) }
-                        )
-                    }
+                TrendGranularity.entries.forEach { g ->
+                    ChoiceChip(g.label, granularity == g) { onGranularityChange(g) }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(
-                        selected = state.rankingSortMetric == RankingSortMetric.BY_TIME,
-                        onClick = { viewModel.selectRankingSortMetric(RankingSortMetric.BY_TIME) },
-                        shape = RoundedCornerShape(50),
-                        label = { Text("時間") }
-                    )
-                    FilterChip(
-                        selected = state.rankingSortMetric == RankingSortMetric.BY_PLAYS,
-                        onClick = { viewModel.selectRankingSortMetric(RankingSortMetric.BY_PLAYS) },
-                        shape = RoundedCornerShape(50),
-                        label = { Text("回数") }
-                    )
+                RankingSortMetric.entries.forEach { metric ->
+                    val label = if (metric == RankingSortMetric.BY_TIME) "時間" else "回数"
+                    ChoiceChip(label, state.rankingSortMetric == metric) {
+                        viewModel.selectRankingSortMetric(metric)
+                    }
                 }
             }
         }
@@ -847,44 +894,28 @@ private fun TrendsTabContent(
             TrendBarChartCard(
                 title = if (granularity == TrendGranularity.YEARLY) "年別推移" else "月別推移",
                 entries = entries,
-                metric = state.rankingSortMetric
+                metric = state.rankingSortMetric,
+                scopeKey = state.filter
             )
         }
 
         if (entries.isNotEmpty()) {
             item {
-                Text(
-                    text = "期間別内訳（新しい順）",
-                    style = MaterialTheme.typography.titleMedium
-                )
+                OutlinedButton(onClick = { expanded = !expanded }) {
+                    Text(if (expanded) "期間別内訳を閉じる" else "期間別内訳を見る（新しい順・${entries.size}件）")
+                }
             }
-            val reversed = entries.asReversed()
-            itemsIndexed(reversed, key = { _, e -> "trend_${e.fullLabel}" }) { _, entry ->
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = MaterialTheme.shapes.medium,
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceContainer
-                    )
-                ) {
-                    Row(
+            if (expanded) {
+                itemsIndexed(entries.asReversed(), key = { _, e -> "trend_${e.fullLabel}" }) { _, entry ->
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                            .semantics(mergeDescendants = true) {}
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
                     ) {
+                        Text(entry.fullLabel, style = MaterialTheme.typography.titleMedium)
                         Text(
-                            text = entry.fullLabel,
-                            style = MaterialTheme.typography.titleSmall
-                        )
-                        Text(
-                            text = String.format(
-                                Locale.US,
-                                "%s / %,d回",
-                                formatHours(entry.totalMsPlayed),
-                                entry.playCount
-                            ),
+                            text = entry.valueLabel,
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.primary,
                             fontWeight = FontWeight.SemiBold
@@ -895,6 +926,13 @@ private fun TrendsTabContent(
         }
 
         state.insights?.let { insights ->
+            item {
+                Text(
+                    text = "インサイト",
+                    modifier = Modifier.semantics { heading() },
+                    style = MaterialTheme.typography.headlineSmall
+                )
+            }
             item {
                 ListeningClockCard(insights = insights)
             }
@@ -921,6 +959,7 @@ private fun TrendsTabContent(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun RankingsTabContent(
     state: MainUiState,
@@ -937,11 +976,15 @@ private fun RankingsTabContent(
     val maxMetric = items.firstOrNull()?.let {
         if (state.rankingSortMetric == RankingSortMetric.BY_TIME) it.totalMsPlayed else it.playCount.toLong()
     } ?: 1L
+    val listState = rememberSaveable(
+        state.filter, state.rankingCategory, state.rankingSortMetric, saver = LazyListState.Saver
+    ) { LazyListState() }
 
     LazyColumn(
+        state = listState,
         modifier = modifier,
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         item {
             PeriodSelectorStrip(
@@ -953,45 +996,35 @@ private fun RankingsTabContent(
         }
 
         item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                FilterChip(
-                    selected = state.rankingCategory == RankingCategory.ARTISTS,
-                    onClick = { viewModel.selectRankingCategory(RankingCategory.ARTISTS) },
-                    shape = RoundedCornerShape(50),
-                    label = { Text("アーティスト") }
-                )
-                FilterChip(
-                    selected = state.rankingCategory == RankingCategory.TRACKS,
-                    onClick = { viewModel.selectRankingCategory(RankingCategory.TRACKS) },
-                    shape = RoundedCornerShape(50),
-                    label = { Text("曲") }
-                )
-                FilterChip(
-                    selected = state.rankingCategory == RankingCategory.ALBUMS,
-                    onClick = { viewModel.selectRankingCategory(RankingCategory.ALBUMS) },
-                    shape = RoundedCornerShape(50),
-                    label = { Text("アルバム") }
-                )
-            }
+            FilterChipRow(
+                filter = state.filter,
+                onToggleMin30s = viewModel::toggleMinDuration30s,
+                onTogglePodcasts = viewModel::toggleIncludePodcasts,
+                onToggleVideoTracks = viewModel::toggleIncludeVideoTracks
+            )
         }
 
         item {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(
-                    selected = state.rankingSortMetric == RankingSortMetric.BY_TIME,
-                    onClick = { viewModel.selectRankingSortMetric(RankingSortMetric.BY_TIME) },
-                    shape = RoundedCornerShape(50),
-                    label = { Text("再生時間順") }
-                )
-                FilterChip(
-                    selected = state.rankingSortMetric == RankingSortMetric.BY_PLAYS,
-                    onClick = { viewModel.selectRankingSortMetric(RankingSortMetric.BY_PLAYS) },
-                    shape = RoundedCornerShape(50),
-                    label = { Text("再生回数順") }
-                )
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                listOf(
+                    RankingCategory.ARTISTS to "アーティスト",
+                    RankingCategory.TRACKS to "曲",
+                    RankingCategory.ALBUMS to "アルバム"
+                ).forEach { (category, label) ->
+                    ChoiceChip(label, state.rankingCategory == category) {
+                        viewModel.selectRankingCategory(category)
+                    }
+                }
+            }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                RankingSortMetric.entries.forEach { metric ->
+                    ChoiceChip(sortLabel(metric), state.rankingSortMetric == metric) {
+                        viewModel.selectRankingSortMetric(metric)
+                    }
+                }
             }
         }
 
@@ -1047,6 +1080,16 @@ private fun RankingsTabContent(
 }
 
 @Composable
+private fun ChoiceChip(label: String, selected: Boolean, onClick: () -> Unit) {
+    FilterChip(
+        selected = selected,
+        onClick = onClick,
+        shape = if (selected) RoundedCornerShape(50) else RoundedCornerShape(10.dp),
+        label = { Text(if (selected) "✓ $label" else label) }
+    )
+}
+
+@Composable
 private fun DataTabContent(
     state: MainUiState,
     isBusy: Boolean,
@@ -1075,44 +1118,22 @@ private fun DataTabContent(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text(
-                        text = "ローカルデータ管理",
-                        style = MaterialTheme.typography.titleMedium
+                        text = "端末内の履歴",
+                        modifier = Modifier.semantics { heading() },
+                        style = MaterialTheme.typography.headlineSmall
                     )
                     Text(
                         text = "新しい Spotify Extended Streaming History の標準ZIPまたはJSONを取り込むと、重複を自動スキップして差分のみ追加されます（IPアドレスは保存されません）。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Button(
-                            enabled = !isBusy,
-                            onClick = onImportClick,
-                            shape = RoundedCornerShape(50)
-                        ) {
-                            Text(if (state.hasAnyRecords) "新しい ZIP で更新（マージ）" else "ZIP / JSON を取り込む")
-                        }
-                        if (state.hasAnyRecords || state.hasImportBatches) {
-                            OutlinedButton(
-                                enabled = !isBusy,
-                                onClick = onResetRequest,
-                                shape = RoundedCornerShape(50)
-                            ) {
-                                Text("初期化")
-                            }
-                        }
+                    Button(enabled = !isBusy, onClick = onImportClick) {
+                        Icon(imageVector = Icons.Rounded.UploadFile, contentDescription = null)
+                        Spacer(modifier = Modifier.padding(horizontal = 4.dp))
+                        Text(if (state.hasAnyRecords) "ZIP / JSON を追加" else "ZIP / JSON を取り込む")
                     }
                 }
             }
-        }
-
-        item {
-            PrivacyAndCacheSettingsCard(
-                state = state,
-                isBusy = isBusy,
-                onToggleOfflineOnly = onToggleOfflineOnly,
-                onToggleOEmbedOptIn = onToggleOEmbedOptIn,
-                onClearArtworkCache = onClearArtworkCache
-            )
         }
 
         if (state.isImporting || state.isClearing) {
@@ -1150,6 +1171,38 @@ private fun DataTabContent(
                         Text("新規追加: ${outcome.insertedCount} 件 / 重複スキップ: ${outcome.duplicateSkippedCount} 件")
                         if (outcome.invalidRecordCount > 0) {
                             Text("不正レコード除外: ${outcome.invalidRecordCount} 件")
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            PrivacyAndCacheSettingsCard(
+                state = state,
+                isBusy = isBusy,
+                onToggleOfflineOnly = onToggleOfflineOnly,
+                onToggleOEmbedOptIn = onToggleOEmbedOptIn,
+                onClearArtworkCache = onClearArtworkCache
+            )
+        }
+
+        if (state.hasAnyRecords || state.hasImportBatches) {
+            item {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = MaterialTheme.shapes.large,
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    contentColor = MaterialTheme.colorScheme.onErrorContainer
+                ) {
+                    Column(
+                        modifier = Modifier.padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text("データの初期化", style = MaterialTheme.typography.titleMedium)
+                        Text("この端末の履歴・取り込み履歴・画像キャッシュを消します。元のZIPと保存済みPNGは残ります。")
+                        OutlinedButton(enabled = !isBusy, onClick = onResetRequest) {
+                            Text("初期化の確認へ", color = MaterialTheme.colorScheme.onErrorContainer)
                         }
                     }
                 }
@@ -1233,77 +1286,19 @@ private fun PrivacyAndCacheSettingsCard(
                 text = "プライバシー・外部通信設定",
                 style = MaterialTheme.typography.titleMedium
             )
+            CommunicationControls(state, onToggleOfflineOnly, onToggleOEmbedOptIn)
+            Text("端末内の画像", style = MaterialTheme.typography.titleMedium)
             Text(
-                text = "初期状態はオフライン専用（外部通信ゼロ）です。アートワーク表示はオプトインをONにし、オフライン専用モードをOFFにした場合のみオンデマンドで取得し端末内キャッシュ（30日TTL）へ保存します。履歴内のIPアドレス・ユーザーID・再生日時・再生回数・検索語は送信しませんが、通信の性質上、閲覧対象の公開SpotifyカタログIDと端末の通常の接続元IPアドレス・User-Agent等が通信先（Spotify / CDN）へ伝わり、閲覧対象から嗜好を推測される可能性があります。",
-                style = MaterialTheme.typography.bodySmall,
+                text = cacheSummaryText,
+                style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+            OutlinedButton(
+                enabled = state.hasClearableArtworkCache && !isBusy,
+                onClick = onClearArtworkCache,
+                shape = RoundedCornerShape(50)
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "オフライン専用モード",
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = "ONの間は新規の外部通信とSpotify外部アプリ／Webへの遷移を停止します（許可済みキャッシュ表示はオフラインのまま利用可能）",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                Switch(
-                    checked = state.privacySettings.offlineOnlyMode,
-                    onCheckedChange = onToggleOfflineOnly
-                )
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Spotify oEmbed アートワーク取得（オプトイン）",
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = if (state.privacySettings.offlineOnlyMode) {
-                            "オフライン専用モードONのため新規取得は停止中です（既存の許可済みキャッシュのみ表示）"
-                        } else {
-                            "詳細画面表示時に公開SpotifyカタログIDのみ送信します（接続元IP等は通常のHTTPS通信として通信先に伝わります）"
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                Switch(
-                    checked = state.privacySettings.oEmbedArtworkOptIn,
-                    onCheckedChange = onToggleOEmbedOptIn
-                )
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = cacheSummaryText,
-                    modifier = Modifier.weight(1f),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                OutlinedButton(
-                    enabled = state.hasClearableArtworkCache && !isBusy,
-                    onClick = onClearArtworkCache,
-                    shape = RoundedCornerShape(50)
-                ) {
-                    Text(clearButtonLabel)
-                }
+                Text(clearButtonLabel)
             }
             state.artworkCacheErrorMessage?.let { cacheErr ->
                 Text(
@@ -1313,6 +1308,70 @@ private fun PrivacyAndCacheSettingsCard(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun CommunicationControls(
+    state: MainUiState,
+    onToggleOfflineOnly: (Boolean) -> Unit,
+    onToggleOEmbedOptIn: (Boolean) -> Unit
+) {
+    Text(
+        text = "初期状態はオフライン専用です。画像取得を許可し、オフライン専用を解除した場合だけ、必要な画像を取得して端末に30日間キャッシュします。\n\n" +
+            "履歴内のIPアドレス・ユーザーID・再生日時・回数・検索語は送信しません。Spotify / CDN には公開カタログIDや接続元IPアドレス・User-Agent等が伝わり、嗜好を推測される可能性があります。",
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = "オフライン専用モード",
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = "ONの間は新規の外部通信とSpotify外部アプリ／Webへの遷移を停止します（許可済みキャッシュ表示はオフラインのまま利用可能）",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Switch(
+            checked = state.privacySettings.offlineOnlyMode,
+            modifier = Modifier.semantics { contentDescription = "オフライン専用モード" },
+            onCheckedChange = onToggleOfflineOnly
+        )
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = "Spotify oEmbed アートワーク取得（オプトイン）",
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = if (state.privacySettings.offlineOnlyMode) {
+                    "オフライン専用モードONのため新規取得は停止中です（既存の許可済みキャッシュのみ表示）"
+                } else {
+                    "詳細画面表示時に公開SpotifyカタログIDのみ送信します（接続元IP等は通常のHTTPS通信として通信先に伝わります）"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Switch(
+            checked = state.privacySettings.oEmbedArtworkOptIn,
+            modifier = Modifier.semantics { contentDescription = "Spotify oEmbed アートワーク取得" },
+            onCheckedChange = onToggleOEmbedOptIn
+        )
     }
 }
 
