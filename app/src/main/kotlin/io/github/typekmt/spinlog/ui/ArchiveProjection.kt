@@ -2,6 +2,7 @@ package io.github.typekmt.spinlog.ui
 
 import io.github.typekmt.spinlog.core.analytics.CalendarTrend
 import io.github.typekmt.spinlog.core.analytics.SpinLogAnalytics
+import io.github.typekmt.spinlog.core.analytics.TimelineSearchSession
 import io.github.typekmt.spinlog.core.model.AnalyticsFilter
 import io.github.typekmt.spinlog.core.model.DashboardReport
 import io.github.typekmt.spinlog.core.model.DeepDiveReport
@@ -30,6 +31,8 @@ internal class ArchiveProjection(private val records: List<NormalizedPlaybackRec
     private class Latest<K, V> {
         private var entry: Pair<K, V>? = null
 
+        fun clear() { entry = null }
+
         fun get(key: K, compute: () -> V): V {
             entry?.let { if (it.first == key) return it.second }
             return compute().also { entry = key to it }
@@ -39,6 +42,8 @@ internal class ArchiveProjection(private val records: List<NormalizedPlaybackRec
     private val dashboards = Latest<Pair<Scope, Boolean>, DashboardReport>()
     private val insights = Latest<Scope, ListeningInsightsReport>()
     private val pages = Latest<PageKey, TimelinePage>()
+    private val timelineSearch by lazy(LazyThreadSafetyMode.NONE) { TimelineSearchSession(records) }
+    private var timelineNames: ((NormalizedPlaybackRecord) -> List<String>)? = null
     private val details = Latest<DetailKey, DeepDiveReport>()
     private val months = Latest<ZoneId, Map<YearMonth, LongRange>>()
 
@@ -52,10 +57,20 @@ internal class ArchiveProjection(private val records: List<NormalizedPlaybackRec
             SpinLogAnalytics.computeInsights(records, filter, period, rediscoveryLimit = 10, lowSkipLimit = 10)
         }
 
-    fun timeline(report: DashboardReport, query: TimelineQuery, limit: Int): TimelinePage =
-        pages.get(PageKey(Scope(report.effectiveFilter, report.periodSelection), query, limit)) {
-            SpinLogAnalytics.queryDashboardTimeline(records, report, query, limit)
+    fun timeline(
+        report: DashboardReport,
+        query: TimelineQuery,
+        limit: Int,
+        additionalNames: ((NormalizedPlaybackRecord) -> List<String>)? = null
+    ): TimelinePage {
+        if (timelineNames !== additionalNames) {
+            timelineNames = additionalNames
+            pages.clear()
         }
+        return pages.get(PageKey(Scope(report.effectiveFilter, report.periodSelection), query, limit)) {
+            timelineSearch.query(report, query, limit, additionalNames)
+        }
+    }
 
     fun detail(
         target: DeepDiveTarget, filter: AnalyticsFilter, period: PeriodSelection, sortByTime: Boolean

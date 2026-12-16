@@ -6,6 +6,7 @@ import io.github.typekmt.spinlog.core.model.DashboardReport
 import io.github.typekmt.spinlog.core.model.DeepDiveReport
 import io.github.typekmt.spinlog.core.model.DeepDiveTarget
 import io.github.typekmt.spinlog.core.model.DeviceBreakdownItem
+import io.github.typekmt.spinlog.core.model.DeviceFamily
 import io.github.typekmt.spinlog.core.model.SpotifyLinkScope
 import io.github.typekmt.spinlog.core.model.SpotifyLinkTarget
 import io.github.typekmt.spinlog.core.model.SpotifyLinks
@@ -28,7 +29,21 @@ import java.time.temporal.ChronoUnit
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
+import java.time.YearMonth
 import java.util.Locale
+
+internal fun NormalizedPlaybackRecord.matchesFilter(filter: AnalyticsFilter): Boolean {
+    if (msPlayed < filter.minMsPlayed) return false
+    if (filter.startEpochMs != null && playedAtEpochMs < filter.startEpochMs) return false
+    if (filter.endEpochMs != null && playedAtEpochMs > filter.endEpochMs) return false
+    return when (mediaType) {
+        MediaType.TRACK -> true
+        MediaType.VIDEO_TRACK -> filter.includeVideoTracks
+        MediaType.PODCAST -> filter.includePodcasts
+        MediaType.AUDIOBOOK -> filter.includeAudiobooks
+        MediaType.UNKNOWN -> false
+    }
+}
 
 object SpinLogAnalytics {
 
@@ -37,19 +52,6 @@ object SpinLogAnalytics {
         filter: AnalyticsFilter = AnalyticsFilter()
     ): List<NormalizedPlaybackRecord> {
         return records.filter { it.matchesFilter(filter) }
-    }
-
-    private fun NormalizedPlaybackRecord.matchesFilter(filter: AnalyticsFilter): Boolean {
-        if (msPlayed < filter.minMsPlayed) return false
-        if (filter.startEpochMs != null && playedAtEpochMs < filter.startEpochMs) return false
-        if (filter.endEpochMs != null && playedAtEpochMs > filter.endEpochMs) return false
-        return when (mediaType) {
-            MediaType.TRACK -> true
-            MediaType.VIDEO_TRACK -> filter.includeVideoTracks
-            MediaType.PODCAST -> filter.includePodcasts
-            MediaType.AUDIOBOOK -> filter.includeAudiobooks
-            MediaType.UNKNOWN -> false
-        }
     }
 
     fun availableYears(
@@ -118,22 +120,112 @@ object SpinLogAnalytics {
         rankingLimit: Int = 50
     ): DashboardReport {
         val scope = resolveArchiveScope(records, baseFilter, periodSelection)
-        val scoped = scope.scopedRecords
-
+        val counts = DashboardCounts(scope.effectiveFilter.zoneId)
+        for (row in scope.scopedRecords) counts.add(row)
+        val monthBuckets = counts.monthly()
+        val yearlyTotals = HashMap<Int, PlayTotals>()
+        for (month in monthBuckets) {
+            yearlyTotals.getOrPut(month.year, ::PlayTotals).add(month.totalMsPlayed, month.playCount)
+        }
+        val rankingOrder = rankedItemComparator(sortByTime)
         return DashboardReport(
             periodSelection = scope.effectiveSelection,
             effectiveFilter = scope.effectiveFilter,
             archiveEarliestEpochMs = scope.archiveEarliestEpochMs,
             archiveLatestEpochMs = scope.archiveLatestEpochMs,
             availableYears = scope.availableYears,
-            summary = computeSummaryFromFiltered(scoped),
-            yearlyTrends = yearlyTrendsFromFiltered(scoped, scope.effectiveFilter.zoneId),
-            monthlyTrends = monthlyTrendsFromFiltered(scoped, scope.effectiveFilter.zoneId),
-            topTracks = topTracksFromFiltered(scoped, rankingLimit, sortByTime),
-            topArtists = topArtistsFromFiltered(scoped, rankingLimit, sortByTime),
-            topAlbums = topAlbumsFromFiltered(scoped, rankingLimit, sortByTime),
-            deviceBreakdown = deviceBreakdownFromFiltered(scoped)
+            summary = counts.summary(),
+            yearlyTrends = yearlyTotals.map { (year, total) -> YearlyBucket(year, total.count, total.ms) }
+                .sortedBy { it.year },
+            monthlyTrends = monthBuckets,
+            topTracks = counts.tracks.map { (key, item) ->
+                val row = item.first
+                val uri = AnalyticsKeyCodec.normalizeUri(row.spotifyTrackUri)
+                    ?: AnalyticsKeyCodec.normalizeUri(row.spotifyEpisodeUri)
+                    ?: AnalyticsKeyCodec.normalizeUri(row.audiobookUri)
+                item.ranked(key, row.displayTitle, row.displayCreator, uri)
+            }.sortedWith(rankingOrder).take(rankingLimit),
+            topArtists = counts.artists.map { (key, item) ->
+                item.ranked(key, item.first.displayCreator, null, item.firstTrackUri)
+            }.sortedWith(rankingOrder).take(rankingLimit),
+            topAlbums = counts.albums.map { (key, item) ->
+                item.ranked(key, checkNotNull(item.first.albumName).trim(), item.first.displayCreator, item.firstTrackUri)
+            }.sortedWith(rankingOrder).take(rankingLimit),
+            deviceBreakdown = counts.devices.map { (family, total) ->
+                DeviceBreakdownItem(family, total.count, total.ms)
+            }.sortedWith(deviceOrder)
         )
+    }
+
+    private class PlayTotals {
+        var count: Int = 0
+            private set
+        var ms: Long = 0
+            private set
+
+        fun add(playedMs: Long, plays: Int = 1) {
+            count += plays
+            ms += playedMs
+        }
+    }
+
+    private class RankingTotals(val first: NormalizedPlaybackRecord) {
+        val totals = PlayTotals()
+        var firstTrackUri: String? = null
+
+        fun ranked(key: String, title: String, subtitle: String?, uri: String?) =
+            RankedItem(key, title, subtitle, uri, totals.count, totals.ms)
+    }
+
+    // Keep one representative and counters per group instead of retaining six sets of
+    // record references. Keys and representative choice stay in original archive order.
+    private class DashboardCounts(private val zoneId: ZoneId) {
+        val tracks = HashMap<String, RankingTotals>()
+        val artists = HashMap<String, RankingTotals>()
+        val albums = HashMap<String, RankingTotals>()
+        val devices = HashMap<DeviceFamily, PlayTotals>()
+        private val months = HashMap<YearMonth, PlayTotals>()
+        private val all = PlayTotals()
+        private var skipped = 0
+        private var knownSkipped = 0
+        private var firstEpoch = Long.MAX_VALUE
+        private var latestEpoch = Long.MIN_VALUE
+
+        fun add(row: NormalizedPlaybackRecord) {
+            val time = row.msPlayed
+            all.add(time)
+            if (row.skipped != null) {
+                knownSkipped++
+                if (row.skipped) skipped++
+            }
+            val epoch = row.playedAtEpochMs
+            firstEpoch = minOf(firstEpoch, epoch)
+            latestEpoch = maxOf(latestEpoch, epoch)
+            months.getOrPut(YearMonth.from(Instant.ofEpochMilli(epoch).atZone(zoneId)), ::PlayTotals).add(time)
+            devices.getOrPut(row.deviceFamily, ::PlayTotals).add(time)
+
+            tracks.getOrPut(row.stableItemKey) { RankingTotals(row) }.totals.add(time)
+            val artist = artists.getOrPut(row.stableCreatorKey) { RankingTotals(row) }
+            val album = row.stableAlbumKey?.let { key -> albums.getOrPut(key) { RankingTotals(row) } }
+            artist.totals.add(time)
+            album?.totals?.add(time)
+            val artistNeedsUri = artist.firstTrackUri == null
+            val albumNeedsUri = album != null && album.firstTrackUri == null
+            if (artistNeedsUri || albumNeedsUri) {
+                val uri = AnalyticsKeyCodec.normalizeUri(row.spotifyTrackUri)
+                if (artistNeedsUri) artist.firstTrackUri = uri
+                if (albumNeedsUri) album?.firstTrackUri = uri
+            }
+        }
+
+        fun summary(): SummaryStats = SummaryStats(
+            all.count, all.ms, tracks.size, artists.size, albums.size, skipped, knownSkipped,
+            firstEpoch.takeIf { all.count != 0 }, latestEpoch.takeIf { all.count != 0 }
+        )
+
+        fun monthly(): List<MonthlyBucket> = months.entries.sortedBy { it.key }.map { (month, total) ->
+            MonthlyBucket(month.year, month.monthValue, total.count, total.ms)
+        }
     }
 
     /**
@@ -209,7 +301,7 @@ object SpinLogAnalytics {
         limit: Int = 100
     ): TimelinePage {
         val scope = resolveArchiveScope(records, baseFilter, periodSelection)
-        val matched = scope.scopedRecords.filter(timelinePredicate(query))
+        val matched = scope.scopedRecords.filter(TimelineMatcher(query)::matches)
         val safeLimit = limit.coerceAtLeast(1)
         return TimelinePage(
             periodSelection = scope.effectiveSelection,
@@ -233,69 +325,8 @@ object SpinLogAnalytics {
         query: TimelineQuery,
         limit: Int
     ): TimelinePage {
-        var previous = Long.MAX_VALUE
-        val descending = records.all { record ->
-            val ordered = record.playedAtEpochMs <= previous
-            previous = record.playedAtEpochMs
-            ordered
-        }
-        val backwards = descending && !query.sortNewestFirst
-        val source = if (backwards) records.asReversed() else records
-        val matches = timelinePredicate(query)
-        val safeLimit = limit.coerceAtLeast(1)
-        val candidates = ArrayList<NormalizedPlaybackRecord>()
-        var count = 0
-        for (record in source) {
-            if (!record.matchesFilter(dashboard.effectiveFilter) || !matches(record)) continue
-            count++
-            if (!descending || count <= safeLimit || record.playedAtEpochMs == candidates.last().playedAtEpochMs) {
-                candidates.add(record)
-            }
-        }
-        // Restore input order before the stable sort, even for identical timestamp/hash pairs.
-        if (backwards) candidates.reverse()
-        candidates.sortWith(timelineOrder(query))
-        return TimelinePage(
-            dashboard.periodSelection, dashboard.effectiveFilter, candidates.take(safeLimit), count, safeLimit
-        )
+        return TimelineSearchSession(records).query(dashboard, query, limit)
     }
-
-    private fun timelinePredicate(query: TimelineQuery): (NormalizedPlaybackRecord) -> Boolean {
-        val tokens = query.searchText
-            .trim()
-            .split(Regex("\\s+"))
-            .filter { it.isNotEmpty() }
-            .map { it.lowercase(Locale.ROOT) }
-
-        return matches@{ r ->
-            if (query.deviceFamily != null && r.deviceFamily != query.deviceFamily) return@matches false
-            if (query.onlySkipped && r.skipped != true) return@matches false
-            if (tokens.isEmpty()) return@matches true
-
-            val title = r.displayTitle.lowercase(Locale.ROOT)
-            val creator = r.displayCreator.lowercase(Locale.ROOT)
-            val album = r.albumName?.trim()?.lowercase(Locale.ROOT).orEmpty()
-            val platform = r.platformRaw.lowercase(Locale.ROOT)
-            val deviceName = r.deviceFamily.name.lowercase(Locale.ROOT)
-
-            tokens.all { token ->
-                title.contains(token) ||
-                    creator.contains(token) ||
-                    album.contains(token) ||
-                    platform.contains(token) ||
-                    deviceName.contains(token)
-            }
-        }
-    }
-
-    private fun timelineOrder(query: TimelineQuery): Comparator<NormalizedPlaybackRecord> =
-        if (query.sortNewestFirst) {
-            compareByDescending<NormalizedPlaybackRecord> { it.playedAtEpochMs }
-                .thenBy { it.recordHash }
-        } else {
-            compareBy<NormalizedPlaybackRecord> { it.playedAtEpochMs }
-                .thenBy { it.recordHash }
-        }
 
     private data class ArchiveScope(
         val effectiveSelection: PeriodSelection,
@@ -609,6 +640,11 @@ object SpinLogAnalytics {
         }.sortedWith(compareBy<MonthlyBucket> { it.year }.thenBy { it.month })
     }
 
+    private val deviceOrder =
+        compareByDescending<DeviceBreakdownItem> { it.totalMsPlayed }
+            .thenByDescending { it.playCount }
+            .thenBy { it.deviceFamily.name }
+
     private fun deviceBreakdownFromFiltered(
         filtered: List<NormalizedPlaybackRecord>
     ): List<DeviceBreakdownItem> {
@@ -620,11 +656,7 @@ object SpinLogAnalytics {
                     totalMsPlayed = group.sumOf { it.msPlayed }
                 )
             }
-            .sortedWith(
-                compareByDescending<DeviceBreakdownItem> { it.totalMsPlayed }
-                    .thenByDescending { it.playCount }
-                    .thenBy { it.deviceFamily.name }
-            )
+            .sortedWith(deviceOrder)
     }
 
     /**
