@@ -36,6 +36,39 @@ class ListeningStoriesTest {
         ListeningStories.index(rows, f.zoneId).report(f)
     private val previous = listOf(play(0), play(1), play(2))
 
+    @Test fun reunionLinksToActualShortPriorAndEarliestQualifyingReturn() {
+        val priorShort = play(2, ms = 4_000, hash = "actual-short")
+            .copy(playedAtEpochMs = epoch(2) + 29_000)
+        val newFirst = play(92, hash = "actual-return").copy(playedAtEpochMs = epoch(92) + 800)
+        val newLater = play(92, hash = "later").copy(playedAtEpochMs = epoch(92) + 5_000)
+        val shortOnReturnDay = play(92, ms = 1_000, hash = "nonqualifying")
+        val reunion = report((previous + listOf(newLater, newFirst, priorShort, shortOnReturnDay)).reversed(),
+            utc.copy(startEpochMs = epoch(92))).returns.single()
+        assertEquals(90L, reunion.gapDays)
+        assertEquals(ListeningStories.MomentEvidence(priorShort.playedAtEpochMs, "actual-short"), reunion.previousEvidence)
+        assertEquals(ListeningStories.MomentEvidence(newFirst.playedAtEpochMs, "actual-return"), reunion.returnEvidence)
+    }
+
+    @Test fun shuffledTiedEvidenceUsesExactHashBeforeTheCurrentScope() {
+        val p = play(2, hash = "z-actual").copy(playedAtEpochMs = epoch(2) + 10)
+        val q = p.copy(recordHash = "a-actual")
+        val data = previous + listOf(q, p, play(92))
+        val a = report(data).returns.single()
+        val b = report(data.reversed()).returns.single()
+        assertEquals("a-actual", a.previousEvidence?.recordHash)
+        assertEquals(a.previousEvidence, b.previousEvidence)
+        assertEquals(a.returnEvidence, b.returnEvidence)
+    }
+
+    @Test fun missingExactAnchorDoesNotTurnDateIntoProofOfATimestamp() {
+        val last = play(2, hash = "").copy(playedAtEpochMs = epoch(2) + 1)
+        val result = report(previous + last + play(92, hash = "")).returns.single()
+        assertEquals(date(2), result.previous)
+        assertEquals(date(92), result.date)
+        assertNull(result.previousEvidence)
+        assertNull(result.returnEvidence)
+    }
+
     @Test fun exactlyNinetyDaysUsesWholeCalendarDaysAndMayLookBeforeScope() {
         val r = report(previous + play(92), utc.copy(startEpochMs = epoch(92), endEpochMs = epoch(92)))
         assertEquals(1, r.plays)

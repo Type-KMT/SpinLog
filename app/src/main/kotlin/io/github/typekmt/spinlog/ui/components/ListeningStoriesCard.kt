@@ -33,7 +33,8 @@ fun ListeningStoriesCard(
     report: ListeningStories.Report,
     onOpenTrack: (DeepDiveTarget.Track) -> Unit,
     displayNames: (ListeningStories.Track) -> Pair<String, String?> =
-        { it.target.displayTitle to it.target.displaySubtitle }
+        { it.target.displayTitle to it.target.displaySubtitle },
+    openMoment: ((epochMs: Long, recordHash: String) -> Unit)? = null
 ) {
     var showReturns by rememberSaveable(report.filter) { mutableStateOf(false) }
     var showChapters by rememberSaveable(report.filter) { mutableStateOf(false) }
@@ -100,6 +101,14 @@ fun ListeningStoriesCard(
                         )
                         TrackButton(names) { onOpenTrack(item.track.target) }
                         JournalNote("同じ配信IDの前回記録：${journalDate.format(item.previous)}")
+                        if (openMoment != null) {
+                            item.previousEvidence?.let { evidence ->
+                                JournalButton("前に聴いた日の記録") { openMoment(evidence.epochMs, evidence.recordHash) }
+                            }
+                            item.returnEvidence?.let { evidence ->
+                                JournalButton("また聴いた日の記録") { openMoment(evidence.epochMs, evidence.recordHash) }
+                            }
+                        }
                         val follow = item.followUp
                         if (follow == null) {
                             JournalNote("同日の記録まで。翌日以降の追跡はまだできません。")

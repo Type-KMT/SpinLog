@@ -34,13 +34,17 @@ object ListeningStories {
         val trackDays: Int
     )
 
+    data class MomentEvidence(val epochMs: Long, val recordHash: String)
+
     data class Return(
         val track: Track,
         val previous: LocalDate,
         val date: LocalDate,
         val gapDays: Long,
         /** Null when there was no later calendar day in the observable selected range. */
-        val followUp: FollowUp?
+        val followUp: FollowUp?,
+        val previousEvidence: MomentEvidence? = null,
+        val returnEvidence: MomentEvidence? = null
     )
 
     data class TopTrack(val track: Track, val plays: Int, val durationMs: Long)
@@ -272,8 +276,41 @@ object ListeningStories {
                         Integer.bitCount(observedDays), Integer.bitCount(trackDays)
                     )
                 }
-                Return(label(item.row), LocalDate.ofEpochDay(item.previous), date, item.dayKey - item.previous, follow)
+                val previousDay = LocalDate.ofEpochDay(item.previous)
+                Return(
+                    label(item.row), previousDay, date, item.dayKey - item.previous, follow,
+                    lastEvidenceOnDay(previousDay, item.uri, filter, checkCancellation),
+                    item.row.takeIf { it.recordHash.isNotBlank() }?.let {
+                        MomentEvidence(it.playedAtEpochMs, it.recordHash)
+                    }
+                )
             }
+        }
+
+        // Only the requested day for each displayed reunion is searched, never the full gap.
+        // The report has already failed closed for a reversal of local dates.
+        private fun lastEvidenceOnDay(
+            date: LocalDate,
+            uri: String,
+            filter: AnalyticsFilter,
+            checkCancellation: () -> Unit
+        ): MomentEvidence? {
+            val start = epochStart(date, zone)
+            val end = epochEnd(date, zone)
+            if (end < start) return null
+            var i = if (end == Long.MAX_VALUE) chronological.lastIndex else lowerBound(end + 1L) - 1
+            var best: NormalizedPlaybackRecord? = null
+            while (i >= 0) {
+                if ((i and 1023) == 0) checkCancellation()
+                val row = chronological[i--]
+                val time = row.playedAtEpochMs
+                if (time < start || (best != null && time < best.playedAtEpochMs)) break
+                if (day(time, zone) != date || !music(row, filter) || catalogTrackUri(row.spotifyTrackUri) != uri) continue
+                // Do not substitute midnight or an older valid hash for the latest event.
+                if (best == null || (row.recordHash.isNotBlank() &&
+                    (best.recordHash.isBlank() || row.recordHash < best.recordHash))) best = row
+            }
+            return best?.takeIf { it.recordHash.isNotBlank() }?.let { MomentEvidence(it.playedAtEpochMs, it.recordHash) }
         }
 
         private fun lowerBound(epoch: Long): Int {

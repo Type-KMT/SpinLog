@@ -69,6 +69,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.typekmt.spinlog.core.analytics.ListeningSessions
+import io.github.typekmt.spinlog.core.analytics.ListeningEraCompare
 import io.github.typekmt.spinlog.core.model.DeepDiveTarget
 import io.github.typekmt.spinlog.core.model.PeriodSelection
 import io.github.typekmt.spinlog.core.model.RankingCategory
@@ -76,6 +77,10 @@ import io.github.typekmt.spinlog.core.model.RankingSortMetric
 import io.github.typekmt.spinlog.ui.alias.AliasEditorDialog
 import io.github.typekmt.spinlog.ui.alias.AliasPresentation
 import io.github.typekmt.spinlog.ui.components.CalendarRangeDialog
+import io.github.typekmt.spinlog.ui.components.ListeningEraWorkbench
+import io.github.typekmt.spinlog.ui.components.ListeningMomentSheet
+import io.github.typekmt.spinlog.ui.components.ListeningMomentDialog
+import io.github.typekmt.spinlog.ui.components.SpinLogFlagshipDemo
 import io.github.typekmt.spinlog.ui.components.ListeningStoriesCard
 import io.github.typekmt.spinlog.ui.components.ListeningSessionsCard
 import io.github.typekmt.spinlog.ui.components.DeepDiveContent
@@ -174,6 +179,9 @@ fun MainScreen(viewModel: MainViewModel) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     var selectedTab by rememberSaveable { mutableStateOf(MainTab.OVERVIEW) }
     var trendGranularity by rememberSaveable { mutableStateOf(TrendGranularity.MONTHLY) }
+    var storyMoment by remember { mutableStateOf<ListeningEraCompare.Evidence?>(null) }
+    var showEraWorkbench by rememberSaveable { mutableStateOf(false) }
+    var showFlagshipDemo by rememberSaveable { mutableStateOf(false) }
     var showAliasDialog by rememberSaveable { mutableStateOf(false) }
     var showResetDialog by remember { mutableStateOf(false) }
     var showWrappedExportDialog by remember { mutableStateOf(false) }
@@ -190,10 +198,13 @@ fun MainScreen(viewModel: MainViewModel) {
     // When batches exist with 0 valid playback records, open Data tab so results, history, and reset are immediately reachable
     LaunchedEffect(state.hasAnyRecords, state.hasImportBatches) {
         if (hadRecords && !state.hasAnyRecords) {
+            storyMoment = null
+            showEraWorkbench = false
             showAliasDialog = false
             MainTab.entries.forEach { tabState.removeState(it.name) }
             selectedTab = MainTab.OVERVIEW
         }
+        if (state.hasAnyRecords) showFlagshipDemo = false
         hadRecords = state.hasAnyRecords
         if (!state.hasAnyRecords && state.hasImportBatches) {
             selectedTab = MainTab.DATA
@@ -331,6 +342,7 @@ fun MainScreen(viewModel: MainViewModel) {
                 state = state,
                 isBusy = isBusy,
                 onImportClick = launchFilePicker,
+                onOpenDemo = { showFlagshipDemo = true },
                 onToggleOfflineOnly = viewModel::setOfflineOnlyMode,
                 onToggleOEmbedOptIn = viewModel::setOEmbedArtworkOptIn,
                 onClearArtworkCache = viewModel::clearArtworkCache,
@@ -363,6 +375,7 @@ fun MainScreen(viewModel: MainViewModel) {
                                     selectedTab = MainTab.TRENDS
                                 },
                                 onExportWrapped = requestWrappedExport,
+                                onOpenEraWorkbench = { showEraWorkbench = true },
                                 modifier = Modifier
                                     .fillMaxSize()
                                     .padding(innerPadding)
@@ -383,6 +396,7 @@ fun MainScreen(viewModel: MainViewModel) {
                                 viewModel = viewModel,
                                 granularity = trendGranularity,
                                 onGranularityChange = { trendGranularity = it },
+                                onOpenStoryMoment = { epochMs, hash -> storyMoment = ListeningEraCompare.Evidence(hash, epochMs) },
                                 modifier = Modifier
                                     .fillMaxSize()
                                     .padding(innerPadding)
@@ -453,6 +467,31 @@ fun MainScreen(viewModel: MainViewModel) {
                 }
             }
         }
+    }
+
+    storyMoment?.takeIf { state.hasAnyRecords && !state.isClearing }?.let { evidence ->
+        ListeningMomentDialog(evidence, state.filter.zoneId, load = {
+            viewModel.listeningMoment(evidence.epochMs, evidence.recordHash, state.filter.zoneId)
+        }, names = { row -> state.aliasPresentation.title(row) to state.aliasPresentation.creator(row) },
+            onClose = { storyMoment = null })
+    }
+
+    if (showEraWorkbench && state.hasAnyRecords && !state.isClearing) {
+        ListeningEraWorkbench(
+            latestEpochMs = state.archiveLatestEpochMs,
+            filter = state.filter,
+            load = { request -> viewModel.listeningEraComparison(request, state.filter) },
+            aliases = { track -> state.aliasPresentation.targetTitle(track) to state.aliasPresentation.targetSubtitle(track) },
+            moment = { evidence ->
+                ListeningMomentSheet(evidence, state.filter.zoneId, load = {
+                    viewModel.listeningMoment(evidence.epochMs, evidence.recordHash, state.filter.zoneId)
+                }, names = { row -> state.aliasPresentation.title(row) to state.aliasPresentation.creator(row) })
+            },
+            onClose = { showEraWorkbench = false }
+        )
+    }
+    if (showFlagshipDemo && !state.hasAnyRecords) {
+        SpinLogFlagshipDemo { showFlagshipDemo = false }
     }
 
     if (showAliasDialog && state.hasAnyRecords && !state.isClearing) {
@@ -630,6 +669,7 @@ private fun EmptyOnboardingContent(
     state: MainUiState,
     isBusy: Boolean,
     onImportClick: () -> Unit,
+    onOpenDemo: () -> Unit,
     onToggleOfflineOnly: (Boolean) -> Unit,
     onToggleOEmbedOptIn: (Boolean) -> Unit,
     onClearArtworkCache: () -> Unit,
@@ -670,6 +710,9 @@ private fun EmptyOnboardingContent(
                         Icon(imageVector = Icons.Rounded.UploadFile, contentDescription = null)
                         Spacer(modifier = Modifier.padding(horizontal = 4.dp))
                         Text("ZIP / JSON を取り込む")
+                    }
+                    TextButton(onClick = onOpenDemo, enabled = !isBusy) {
+                        Text("架空の履歴で試す")
                     }
                 }
             }
@@ -733,6 +776,7 @@ private fun OverviewTabContent(
     onOpenArtistRankings: () -> Unit,
     onOpenTrends: () -> Unit,
     onExportWrapped: () -> Unit,
+    onOpenEraWorkbench: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val scopeCaption = formatPeriodScopeCaption(
@@ -760,6 +804,19 @@ private fun OverviewTabContent(
             item(key = "error", contentType = "error") { ErrorBannerCard(message = err) }
         }
 
+        item(key = "eras", contentType = "shortcut") {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = MaterialTheme.shapes.extraLarge,
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)
+                ) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("聴き方の変化", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge)
+                        Text("昔と今で変わった曲から、その日の記録まで。")
+                        Button(onClick = onOpenEraWorkbench, enabled = !state.isBusy) { Text("聴き方を比べる") }
+                    }
+                }
+            }
         item(key = "period", contentType = "period") {
             PeriodSelectorStrip(
                 selected = state.periodSelection,
@@ -897,6 +954,7 @@ private fun TrendsTabContent(
     viewModel: MainViewModel,
     granularity: TrendGranularity,
     onGranularityChange: (TrendGranularity) -> Unit,
+    onOpenStoryMoment: (Long, String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var sessionsOpen by rememberSaveable { mutableStateOf(false) }
@@ -1025,6 +1083,7 @@ private fun TrendsTabContent(
                     ListeningStoriesCard(
                         report = it,
                         onOpenTrack = { target -> viewModel.openDeepDive(target) },
+                        openMoment = onOpenStoryMoment,
                         displayNames = { track -> state.aliasPresentation.targetTitle(track.target) to
                             state.aliasPresentation.targetSubtitle(track.target) }
                     )
