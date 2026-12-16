@@ -35,6 +35,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -47,6 +48,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -163,12 +165,14 @@ fun PeriodSelectorStrip(
     scopeCaption: String? = null,
     modifier: Modifier = Modifier
 ) {
-    val options = buildList {
-        add(PeriodSelection.AllTime)
-        add(PeriodSelection.Last30Days)
-        add(PeriodSelection.Last90Days)
-        add(PeriodSelection.Last365Days)
-        availableYears.forEach { add(PeriodSelection.SpecificYear(it)) }
+    val options = remember(availableYears) {
+        buildList<PeriodSelection> {
+            add(PeriodSelection.AllTime)
+            add(PeriodSelection.Last30Days)
+            add(PeriodSelection.Last90Days)
+            add(PeriodSelection.Last365Days)
+            availableYears.forEach { add(PeriodSelection.SpecificYear(it)) }
+        }
     }
 
     val selectedIndex = options.indexOf(selected).coerceAtLeast(0)
@@ -525,7 +529,9 @@ fun RankingRowCard(
     } else {
         0f
     }
-    val (firstValue, secondValue) = rankingValueLabels(item, sortMetric)
+    val (firstValue, secondValue) = remember(item.totalMsPlayed, item.playCount, sortMetric) {
+        rankingValueLabels(item, sortMetric)
+    }
     val shape = RoundedCornerShape(18.dp)
     val tap = if (onClick != null) {
         Modifier.clickable(onClickLabel = "詳細を開く", role = Role.Button, onClick = onClick)
@@ -541,19 +547,18 @@ fun RankingRowCard(
             .padding(horizontal = 12.dp, vertical = 14.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Surface(
-            shape = RoundedCornerShape(8.dp, 8.dp, 18.dp, 18.dp),
-            color = if (rank <= 3) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh,
-            contentColor = if (rank <= 3) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
-        ) {
-            Box(modifier = Modifier.widthIn(min = 36.dp).padding(6.dp), contentAlignment = Alignment.Center) {
-                Text(
-                    text = "$rank",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.ExtraBold
-                )
-            }
-        }
+        Text(
+            text = "$rank",
+            modifier = Modifier.widthIn(min = 36.dp)
+                .background(
+                    if (rank <= 3) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh,
+                    RoundedCornerShape(8.dp, 8.dp, 18.dp, 18.dp)
+                ).padding(6.dp),
+            textAlign = TextAlign.Center,
+            color = if (rank <= 3) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.ExtraBold
+        )
         Column(
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(4.dp)

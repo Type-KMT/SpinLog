@@ -402,8 +402,11 @@ fun MainScreen(viewModel: MainViewModel) {
                                     .padding(innerPadding)
                             )
                         } else {
+                            val input by viewModel.timelineInput.collectAsStateWithLifecycle()
                             TimelineTabContent(
                                 state = state,
+                                input = input.query,
+                                requestedLimit = input.limit,
                                 onSelectPeriod = viewModel::selectPeriod,
                                 onToggle30s = viewModel::toggleMinDuration30s,
                                 onTogglePodcasts = viewModel::toggleIncludePodcasts,
@@ -685,7 +688,7 @@ private fun OverviewTabContent(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         if (state.isImporting || state.isClearing) {
-            item {
+            item(key = "progress", contentType = "progress") {
                 ImportProgressCard(
                     processedCount = state.importingProcessedCount,
                     isClearing = state.isClearing
@@ -694,10 +697,10 @@ private fun OverviewTabContent(
         }
 
         state.errorMessage?.let { err ->
-            item { ErrorBannerCard(message = err) }
+            item(key = "error", contentType = "error") { ErrorBannerCard(message = err) }
         }
 
-        item {
+        item(key = "period", contentType = "period") {
             PeriodSelectorStrip(
                 selected = state.periodSelection,
                 availableYears = state.availableYears,
@@ -705,7 +708,7 @@ private fun OverviewTabContent(
             )
         }
 
-        item {
+        item(key = "filters", contentType = "filters") {
             FilterChipRow(
                 filter = state.filter,
                 onToggleMin30s = viewModel::toggleMinDuration30s,
@@ -715,7 +718,7 @@ private fun OverviewTabContent(
         }
 
         state.summary?.let { summary ->
-            item {
+            item(key = "summary", contentType = "summary") {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     HeroSummaryCard(
                         summary = summary,
@@ -729,8 +732,8 @@ private fun OverviewTabContent(
                     }
                 }
             }
-            item { MetricStatGrid(summary = summary) }
-            item {
+            item(key = "metrics", contentType = "metrics") { MetricStatGrid(summary = summary) }
+            item(key = "months", contentType = "chart") {
                 TrendBarChartCard(
                     title = "月別の再生時間",
                     entries = rememberCalendarEntries(state),
@@ -739,7 +742,7 @@ private fun OverviewTabContent(
                 )
                 TextButton(onClick = onOpenTrends) { Text("月ごとの内訳とインサイトを見る") }
             }
-            item {
+            item(key = "wrapped", contentType = "wrapped") {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     OutlinedButton(
                         enabled = !state.isBusy && !state.isExportingWrapped,
@@ -765,7 +768,7 @@ private fun OverviewTabContent(
         }
 
         if (state.yearlyTrends.isNotEmpty()) {
-            item {
+            item(key = "years", contentType = "chart") {
                 TrendBarChartCard(
                     title = "年別の再生時間",
                     entries = rememberYearlyEntries(state),
@@ -776,20 +779,20 @@ private fun OverviewTabContent(
         }
 
         if (state.deviceShares.isNotEmpty()) {
-            item {
+            item(key = "devices", contentType = "devices") {
                 DeviceBreakdownCard(shares = state.deviceShares)
             }
         }
 
         if (state.topArtists.isNotEmpty()) {
-            item {
+            item(key = "artists", contentType = "heading") {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "アーティスト上位${state.topArtists.take(5).size}件\n${sortLabel(state.rankingSortMetric)}",
+                        text = "アーティスト上位${minOf(5, state.topArtists.size)}件\n${sortLabel(state.rankingSortMetric)}",
                         modifier = Modifier.weight(1f).semantics { heading() },
                         style = MaterialTheme.typography.titleMedium
                     )
@@ -802,7 +805,7 @@ private fun OverviewTabContent(
             val maxVal = topFive.firstOrNull()?.let {
                 if (state.rankingSortMetric == RankingSortMetric.BY_TIME) it.totalMsPlayed else it.playCount.toLong()
             } ?: 1L
-            itemsIndexed(topFive, key = { _, item -> "overview_${item.key}" }) { idx, item ->
+            itemsIndexed(topFive, key = { _, item -> "overview_${item.key}" }, contentType = { _, _ -> "ranking" }) { idx, item ->
                 RankingRowCard(
                     rank = idx + 1,
                     item = item,
@@ -820,7 +823,7 @@ private fun OverviewTabContent(
             }
         }
 
-        item { Spacer(modifier = Modifier.height(12.dp)) }
+        item(key = "end", contentType = "spacer") { Spacer(modifier = Modifier.height(12.dp)) }
     }
 }
 
@@ -855,7 +858,7 @@ private fun TrendsTabContent(
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        item {
+        item(key = "period", contentType = "period") {
             PeriodSelectorStrip(
                 selected = state.periodSelection,
                 availableYears = state.availableYears,
@@ -864,7 +867,7 @@ private fun TrendsTabContent(
             )
         }
 
-        item {
+        item(key = "filters", contentType = "filters") {
             FilterChipRow(
                 filter = state.filter,
                 onToggleMin30s = viewModel::toggleMinDuration30s,
@@ -873,7 +876,7 @@ private fun TrendsTabContent(
             )
         }
 
-        item {
+        item(key = "granularity", contentType = "selectors") {
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(14.dp)
@@ -890,7 +893,7 @@ private fun TrendsTabContent(
             }
         }
 
-        item {
+        item(key = "trend", contentType = "chart") {
             TrendBarChartCard(
                 title = if (granularity == TrendGranularity.YEARLY) "年別推移" else "月別推移",
                 entries = entries,
@@ -900,13 +903,13 @@ private fun TrendsTabContent(
         }
 
         if (entries.isNotEmpty()) {
-            item {
+            item(key = "expand", contentType = "expand") {
                 OutlinedButton(onClick = { expanded = !expanded }) {
                     Text(if (expanded) "期間別内訳を閉じる" else "期間別内訳を見る（新しい順・${entries.size}件）")
                 }
             }
             if (expanded) {
-                itemsIndexed(entries.asReversed(), key = { _, e -> "trend_${e.fullLabel}" }) { _, entry ->
+                itemsIndexed(entries.asReversed(), key = { _, e -> "trend_${e.fullLabel}" }, contentType = { _, _ -> "trend-row" }) { _, entry ->
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -926,20 +929,20 @@ private fun TrendsTabContent(
         }
 
         state.insights?.let { insights ->
-            item {
+            item(key = "insights", contentType = "heading") {
                 Text(
                     text = "インサイト",
                     modifier = Modifier.semantics { heading() },
                     style = MaterialTheme.typography.headlineSmall
                 )
             }
-            item {
+            item(key = "clock", contentType = "clock") {
                 ListeningClockCard(insights = insights)
             }
-            item {
+            item(key = "heatmap", contentType = "heatmap") {
                 WeekdayHourHeatmapCard(insights = insights)
             }
-            item {
+            item(key = "rediscovery", contentType = "rediscovery") {
                 RediscoveryCard(
                     insights = insights,
                     onOpenDeepDive = { target ->
@@ -947,7 +950,7 @@ private fun TrendsTabContent(
                     }
                 )
             }
-            item {
+            item(key = "low-skip", contentType = "low-skip") {
                 LowSkipFavoritesCard(
                     insights = insights,
                     onOpenDeepDive = viewModel::openDeepDive
@@ -955,7 +958,7 @@ private fun TrendsTabContent(
             }
         }
 
-        item { Spacer(modifier = Modifier.height(12.dp)) }
+        item(key = "end", contentType = "spacer") { Spacer(modifier = Modifier.height(12.dp)) }
     }
 }
 
@@ -986,7 +989,7 @@ private fun RankingsTabContent(
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        item {
+        item(key = "period", contentType = "period") {
             PeriodSelectorStrip(
                 selected = state.periodSelection,
                 availableYears = state.availableYears,
@@ -995,7 +998,7 @@ private fun RankingsTabContent(
             )
         }
 
-        item {
+        item(key = "filters", contentType = "filters") {
             FilterChipRow(
                 filter = state.filter,
                 onToggleMin30s = viewModel::toggleMinDuration30s,
@@ -1004,7 +1007,7 @@ private fun RankingsTabContent(
             )
         }
 
-        item {
+        item(key = "categories", contentType = "selectors") {
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -1029,7 +1032,7 @@ private fun RankingsTabContent(
         }
 
         if (items.isEmpty()) {
-            item {
+            item(key = "empty", contentType = "empty") {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = MaterialTheme.shapes.large,
@@ -1046,7 +1049,7 @@ private fun RankingsTabContent(
                 }
             }
         } else {
-            itemsIndexed(items, key = { _, item -> "rank_${state.rankingCategory.name}_${item.key}" }) { idx, item ->
+            itemsIndexed(items, key = { _, item -> "rank_${state.rankingCategory.name}_${item.key}" }, contentType = { _, _ -> "ranking" }) { idx, item ->
                 RankingRowCard(
                     rank = idx + 1,
                     item = item,
@@ -1075,7 +1078,7 @@ private fun RankingsTabContent(
             }
         }
 
-        item { Spacer(modifier = Modifier.height(12.dp)) }
+        item(key = "end", contentType = "spacer") { Spacer(modifier = Modifier.height(12.dp)) }
     }
 }
 
@@ -1216,7 +1219,7 @@ private fun DataTabContent(
                     style = MaterialTheme.typography.titleMedium
                 )
             }
-            itemsIndexed(state.importBatches, key = { _, b -> "batch_${b.id}" }) { _, batch ->
+            itemsIndexed(state.importBatches, key = { _, b -> "batch_${b.id}" }, contentType = { _, _ -> "import" }) { _, batch ->
                 val dateText = Instant.ofEpochMilli(batch.importedAtEpochMs)
                     .atZone(ZoneId.systemDefault())
                     .format(IMPORT_TIME_FORMATTER)

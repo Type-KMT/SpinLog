@@ -36,17 +36,19 @@ object SpinLogAnalytics {
         records: List<NormalizedPlaybackRecord>,
         filter: AnalyticsFilter = AnalyticsFilter()
     ): List<NormalizedPlaybackRecord> {
-        return records.filter { r ->
-            if (r.msPlayed < filter.minMsPlayed) return@filter false
-            if (filter.startEpochMs != null && r.playedAtEpochMs < filter.startEpochMs) return@filter false
-            if (filter.endEpochMs != null && r.playedAtEpochMs > filter.endEpochMs) return@filter false
-            when (r.mediaType) {
-                MediaType.TRACK -> true
-                MediaType.VIDEO_TRACK -> filter.includeVideoTracks
-                MediaType.PODCAST -> filter.includePodcasts
-                MediaType.AUDIOBOOK -> filter.includeAudiobooks
-                MediaType.UNKNOWN -> false
-            }
+        return records.filter { it.matchesFilter(filter) }
+    }
+
+    private fun NormalizedPlaybackRecord.matchesFilter(filter: AnalyticsFilter): Boolean {
+        if (msPlayed < filter.minMsPlayed) return false
+        if (filter.startEpochMs != null && playedAtEpochMs < filter.startEpochMs) return false
+        if (filter.endEpochMs != null && playedAtEpochMs > filter.endEpochMs) return false
+        return when (mediaType) {
+            MediaType.TRACK -> true
+            MediaType.VIDEO_TRACK -> filter.includeVideoTracks
+            MediaType.PODCAST -> filter.includePodcasts
+            MediaType.AUDIOBOOK -> filter.includeAudiobooks
+            MediaType.UNKNOWN -> false
         }
     }
 
@@ -207,16 +209,68 @@ object SpinLogAnalytics {
         limit: Int = 100
     ): TimelinePage {
         val scope = resolveArchiveScope(records, baseFilter, periodSelection)
+        val matched = scope.scopedRecords.filter(timelinePredicate(query))
+        val safeLimit = limit.coerceAtLeast(1)
+        return TimelinePage(
+            periodSelection = scope.effectiveSelection,
+            effectiveFilter = scope.effectiveFilter,
+            items = matched.sortedWith(timelineOrder(query)).take(safeLimit),
+            totalMatchedCount = matched.size,
+            limit = safeLimit
+        )
+    }
+
+    /**
+     * UI fast path: [dashboard] must belong to this same snapshot. Its effective
+     * filter already includes closed date bounds and the missing-year fallback.
+     * Room emits descending timestamps, but hash order within ties is unspecified.
+     * Count every match; retain only a page plus its entire timestamp tie group.
+     * Unordered input falls back to sorting all matches as in [queryTimeline].
+     */
+    fun queryDashboardTimeline(
+        records: List<NormalizedPlaybackRecord>,
+        dashboard: DashboardReport,
+        query: TimelineQuery,
+        limit: Int
+    ): TimelinePage {
+        var previous = Long.MAX_VALUE
+        val descending = records.all { record ->
+            val ordered = record.playedAtEpochMs <= previous
+            previous = record.playedAtEpochMs
+            ordered
+        }
+        val backwards = descending && !query.sortNewestFirst
+        val source = if (backwards) records.asReversed() else records
+        val matches = timelinePredicate(query)
+        val safeLimit = limit.coerceAtLeast(1)
+        val candidates = ArrayList<NormalizedPlaybackRecord>()
+        var count = 0
+        for (record in source) {
+            if (!record.matchesFilter(dashboard.effectiveFilter) || !matches(record)) continue
+            count++
+            if (!descending || count <= safeLimit || record.playedAtEpochMs == candidates.last().playedAtEpochMs) {
+                candidates.add(record)
+            }
+        }
+        // Restore input order before the stable sort, even for identical timestamp/hash pairs.
+        if (backwards) candidates.reverse()
+        candidates.sortWith(timelineOrder(query))
+        return TimelinePage(
+            dashboard.periodSelection, dashboard.effectiveFilter, candidates.take(safeLimit), count, safeLimit
+        )
+    }
+
+    private fun timelinePredicate(query: TimelineQuery): (NormalizedPlaybackRecord) -> Boolean {
         val tokens = query.searchText
             .trim()
             .split(Regex("\\s+"))
             .filter { it.isNotEmpty() }
             .map { it.lowercase(Locale.ROOT) }
 
-        val matched = scope.scopedRecords.filter { r ->
-            if (query.deviceFamily != null && r.deviceFamily != query.deviceFamily) return@filter false
-            if (query.onlySkipped && r.skipped != true) return@filter false
-            if (tokens.isEmpty()) return@filter true
+        return matches@{ r ->
+            if (query.deviceFamily != null && r.deviceFamily != query.deviceFamily) return@matches false
+            if (query.onlySkipped && r.skipped != true) return@matches false
+            if (tokens.isEmpty()) return@matches true
 
             val title = r.displayTitle.lowercase(Locale.ROOT)
             val creator = r.displayCreator.lowercase(Locale.ROOT)
@@ -232,25 +286,16 @@ object SpinLogAnalytics {
                     deviceName.contains(token)
             }
         }
+    }
 
-        val comparator = if (query.sortNewestFirst) {
+    private fun timelineOrder(query: TimelineQuery): Comparator<NormalizedPlaybackRecord> =
+        if (query.sortNewestFirst) {
             compareByDescending<NormalizedPlaybackRecord> { it.playedAtEpochMs }
                 .thenBy { it.recordHash }
         } else {
             compareBy<NormalizedPlaybackRecord> { it.playedAtEpochMs }
                 .thenBy { it.recordHash }
         }
-
-        val safeLimit = limit.coerceAtLeast(1)
-        val sorted = matched.sortedWith(comparator)
-        return TimelinePage(
-            periodSelection = scope.effectiveSelection,
-            effectiveFilter = scope.effectiveFilter,
-            items = sorted.take(safeLimit),
-            totalMatchedCount = sorted.size,
-            limit = safeLimit
-        )
-    }
 
     private data class ArchiveScope(
         val effectiveSelection: PeriodSelection,

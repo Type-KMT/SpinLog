@@ -41,8 +41,11 @@ fun TrendBarChartCard(
             }
             val monthly = entries.first().month != null
             val byTime = metric == RankingSortMetric.BY_TIME
-            val expandable = monthly && entries.size > 12 &&
-                entries.zipWithNext().all { (a, b) -> a.month?.plusMonths(1) == b.month }
+            val expandable = remember(entries) {
+                monthly && entries.size > 12 && (1 until entries.size).all { index ->
+                    entries[index - 1].month?.plusMonths(1) == entries[index].month
+                }
+            }
             var expanded by rememberSaveable(scopeKey, title, entries.first().fullLabel, entries.last().fullLabel) {
                 mutableStateOf(false)
             }
@@ -51,11 +54,13 @@ fun TrendBarChartCard(
                     Text(if (expanded) "末尾12か月に戻す" else "期間全体のグラフを見る")
                 }
             }
-            val periods = if (monthly && !(expanded && expandable)) entries.takeLast(12) else entries
+            val periods = remember(entries, expanded) {
+                if (monthly && !(expanded && expandable)) entries.takeLast(12) else entries
+            }
             key(scopeKey, title, periods) {
                 var selectedLabel by rememberSaveable { mutableStateOf(periods.last().fullLabel) }
                 val current = periods.find { it.fullLabel == selectedLabel } ?: periods.last()
-                val largest = periods.maxOf { it.value(metric) }
+                val largest = remember(periods, metric) { periods.maxOf { it.value(metric) } }
                 Text(current.fullLabel, style = type.labelLarge, color = colors.onSurfaceVariant)
                 Text(current.valueLabel, style = type.titleLarge, color = colors.primary)
                 val window = if (periods.size < entries.size) "末尾12暦月・" else ""
@@ -68,6 +73,7 @@ fun TrendBarChartCard(
                     items(periods.size, key = { periods[periods.lastIndex - it].fullLabel }) { offset ->
                         val index = periods.lastIndex - offset
                         val entry = periods[index]
+                        val spokenLabel = remember(entry) { "${entry.fullLabel}、${entry.valueLabel}" }
                         val chosen = current == entry
                         val value = entry.value(metric)
                         val label = entry.month?.let {
@@ -77,7 +83,7 @@ fun TrendBarChartCard(
                             modifier = Modifier.widthIn(min = 52.dp)
                                 .background(if (chosen) colors.secondaryContainer else colors.surfaceContainer, MaterialTheme.shapes.medium)
                                 .selectable(chosen, role = Role.RadioButton, onClick = { selectedLabel = entry.fullLabel })
-                                .semantics { contentDescription = "${entry.fullLabel}、${entry.valueLabel}" }
+                                .semantics { contentDescription = spokenLabel }
                                 .padding(4.dp),
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {

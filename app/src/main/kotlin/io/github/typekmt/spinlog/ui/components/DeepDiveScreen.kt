@@ -157,12 +157,12 @@ private fun DetailList(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        item(key = "cover") {
+        item(key = "cover", contentType = "cover") {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) { header() }
         }
 
         // Empty matching data must not remove the period: empty and unobserved months differ.
-        item(key = "trends") {
+        item(key = "trends", contentType = "chart") {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(
@@ -179,23 +179,23 @@ private fun DetailList(
                 if (showYearlyTrend) {
                     TrendBarChartCard(
                         title = "年別推移（記録のある年）",
-                        entries = report.yearlyTrends.map {
-                            TrendBarEntry(
-                                shortLabel = "${it.year}",
-                                fullLabel = "${it.year}年",
-                                playCount = it.playCount,
-                                totalMsPlayed = it.totalMsPlayed
-                            )
+                        entries = remember(report.yearlyTrends) {
+                            report.yearlyTrends.map {
+                                TrendBarEntry("${it.year}", "${it.year}年", it.playCount, it.totalMsPlayed)
+                            }
                         },
                         metric = sortMetric,
                         scopeKey = scopeKey
                     )
                 } else {
-                    val months = calendarTrendEntries(
-                        report.monthlyTrends, report.effectiveFilter,
-                        archiveEarliestEpochMs, archiveLatestEpochMs,
-                        archiveMonths, latestOnly = true
-                    )
+                    val months = remember(
+                        report.monthlyTrends, report.effectiveFilter, archiveEarliestEpochMs, archiveLatestEpochMs, archiveMonths
+                    ) {
+                        calendarTrendEntries(
+                            report.monthlyTrends, report.effectiveFilter, archiveEarliestEpochMs, archiveLatestEpochMs,
+                            archiveMonths, latestOnly = true
+                        )
+                    }
                     TrendBarChartCard(
                         title = if (months.isEmpty()) "月別推移" else "月別推移（末尾${months.size}か月）",
                         entries = months,
@@ -208,7 +208,7 @@ private fun DetailList(
 
         // Top tracks within Artist or Album
         if (report.topTracks.isNotEmpty()) {
-            item {
+            item(key = "tracks", contentType = "heading") {
                 Text(
                     text = "よく聴いた楽曲（Top ${report.topTracks.size}）",
                     modifier = Modifier.semantics { heading() },
@@ -219,7 +219,7 @@ private fun DetailList(
             val maxTrackMetric = report.topTracks.maxOf {
                 if (sortMetric == RankingSortMetric.BY_TIME) it.totalMsPlayed else it.playCount.toLong()
             }
-            itemsIndexed(report.topTracks, key = { _, item -> "dd-track-${item.key}" }) { idx, item ->
+            itemsIndexed(report.topTracks, key = { _, item -> "dd-track-${item.key}" }, contentType = { _, _ -> "ranking" }) { idx, item ->
                 RankingRowCard(
                     rank = idx + 1,
                     item = item,
@@ -240,7 +240,7 @@ private fun DetailList(
 
         // Top albums within Artist
         if (report.topAlbums.isNotEmpty()) {
-            item {
+            item(key = "albums", contentType = "heading") {
                 Text(
                     text = "よく聴いたアルバム（Top ${report.topAlbums.size}）",
                     modifier = Modifier.semantics { heading() },
@@ -251,7 +251,7 @@ private fun DetailList(
             val maxAlbumMetric = report.topAlbums.maxOf {
                 if (sortMetric == RankingSortMetric.BY_TIME) it.totalMsPlayed else it.playCount.toLong()
             }
-            itemsIndexed(report.topAlbums, key = { _, item -> "dd-album-${item.key}" }) { idx, item ->
+            itemsIndexed(report.topAlbums, key = { _, item -> "dd-album-${item.key}" }, contentType = { _, _ -> "ranking" }) { idx, item ->
                 RankingRowCard(
                     rank = idx + 1,
                     item = item,
@@ -272,23 +272,24 @@ private fun DetailList(
 
         // Device breakdown
         if (report.deviceShares.isNotEmpty()) {
-            item {
+            item(key = "devices", contentType = "devices") {
                 DeviceBreakdownCard(shares = report.deviceShares)
             }
         }
 
-        item(key = "recent") {
+        item(key = "recent", contentType = "heading") {
             Text(
                 text = "最近の再生履歴（${report.recentPlays.size} / ${report.totalMatchingPlays}件）",
                 modifier = Modifier.semantics { heading() },
                 style = MaterialTheme.typography.titleLarge
             )
         }
-        items(report.recentPlays, key = { "dd-play-${it.recordHash}" }) { record ->
-            val timestamp = PLAY_DATE_TIME_FORMATTER.format(
-                Instant.ofEpochMilli(record.playedAtEpochMs).atZone(report.effectiveFilter.zoneId)
-            )
-            val currentTrack = (report.target as? DeepDiveTarget.Track)?.itemKey == record.stableItemKey
+        items(report.recentPlays, key = { "dd-play-${it.recordHash}" }, contentType = { "play" }) { record ->
+            val timestamp = remember(record.playedAtEpochMs, report.effectiveFilter.zoneId) {
+                PLAY_DATE_TIME_FORMATTER.format(Instant.ofEpochMilli(record.playedAtEpochMs).atZone(report.effectiveFilter.zoneId))
+            }
+            val track = report.target as? DeepDiveTarget.Track
+            val currentTrack = track != null && track.itemKey == record.stableItemKey
             val openTrack = if (currentTrack) Modifier else Modifier.clickable(
                 role = Role.Button,
                 onClickLabel = "この記録の詳細を開く"

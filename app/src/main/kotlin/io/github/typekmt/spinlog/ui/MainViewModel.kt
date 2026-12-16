@@ -1,6 +1,6 @@
 package io.github.typekmt.spinlog.ui
 
-import io.github.typekmt.spinlog.core.analytics.CalendarTrend
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
 import java.time.YearMonth
 import android.app.Application
@@ -147,6 +147,8 @@ class MainViewModel internal constructor(
 
     private val queryConfigFlow = MutableStateFlow(AnalyticsQueryConfig())
     private val timelineConfigFlow = MutableStateFlow(TimelineConfig())
+    // Echo input immediately, independently of the background analytics transform.
+    internal val timelineInput = timelineConfigFlow.asStateFlow()
     private val deepDiveStackFlow = MutableStateFlow<List<DeepDiveEntry>>(emptyList())
     private val importStatusFlow = MutableStateFlow(ImportStatus())
     private val artworkStatusFlow = MutableStateFlow(ArtworkStatus())
@@ -168,16 +170,14 @@ class MainViewModel internal constructor(
      * updates and executed on Dispatchers.Default.
      */
     private val analyticsFlow = combine(
-        repository.observeAllRecords().map { rows ->
-            rows to CalendarTrend.index(rows, queryConfigFlow.value.filter.zoneId)
-        },
+        repository.observeAllRecords().map { rows -> ArchiveProjection(rows) },
         queryConfigFlow,
         timelineConfigFlow,
         deepDiveStackFlow
-    ) { (records, monthIndex), config, timelineCfg, deepDiveStack ->
+    ) { archive, config, timelineCfg, deepDiveStack ->
         val activeEntry = deepDiveStack.lastOrNull()
         val activeTarget = activeEntry?.target
-        if (records.isEmpty()) {
+        if (archive.isEmpty) {
             if (config.periodSelection != PeriodSelection.AllTime) {
                 queryConfigFlow.update { current ->
                     if (current.periodSelection == config.periodSelection) {
@@ -204,13 +204,7 @@ class MainViewModel internal constructor(
             )
         } else {
             val sortByTime = config.rankingSortMetric == RankingSortMetric.BY_TIME
-            val report = SpinLogAnalytics.computeDashboard(
-                records = records,
-                baseFilter = config.filter,
-                periodSelection = config.periodSelection,
-                sortByTime = sortByTime,
-                rankingLimit = RANKING_LIMIT
-            )
+            val report = archive.dashboard(config.filter, config.periodSelection, sortByTime)
             // Synchronize internal period state if a truly non-existent year fell back to AllTime
             if (report.periodSelection != config.periodSelection) {
                 queryConfigFlow.update { current ->
@@ -221,32 +215,12 @@ class MainViewModel internal constructor(
                     }
                 }
             }
-            val timelinePage = SpinLogAnalytics.queryTimeline(
-                records = records,
-                baseFilter = config.filter,
-                periodSelection = report.periodSelection,
-                query = timelineCfg.query,
-                limit = timelineCfg.limit
-            )
+            val timelinePage = archive.timeline(report, timelineCfg.query, timelineCfg.limit)
             val deepDivePeriod = activeEntry?.periodOverride ?: report.periodSelection
             val deepDiveReport = activeTarget?.let { target ->
-                SpinLogAnalytics.computeDeepDive(
-                    records = records,
-                    target = target,
-                    baseFilter = config.filter,
-                    periodSelection = deepDivePeriod,
-                    sortByTime = sortByTime,
-                    recentLimit = DEEP_DIVE_RECENT_LIMIT,
-                    topSubItemsLimit = DEEP_DIVE_TOP_ITEMS_LIMIT
-                )
+                archive.detail(target, config.filter, deepDivePeriod, sortByTime)
             }
-            val insights = SpinLogAnalytics.computeInsights(
-                records = records,
-                baseFilter = config.filter,
-                periodSelection = report.periodSelection,
-                rediscoveryLimit = INSIGHTS_LIST_LIMIT,
-                lowSkipLimit = INSIGHTS_LIST_LIMIT
-            )
+            val insights = archive.insights(config.filter, report.periodSelection)
             AnalyticsSnapshot(
                 hasAnyRecords = true,
                 config = config.copy(periodSelection = report.periodSelection),
@@ -257,7 +231,7 @@ class MainViewModel internal constructor(
                 deepDiveTarget = activeTarget,
                 deepDiveReport = deepDiveReport,
                 insights = insights,
-                archiveMonths = CalendarTrend.inScope(monthIndex, deepDiveReport?.effectiveFilter ?: report.effectiveFilter)
+                archiveMonths = archive.observedMonths(deepDiveReport?.effectiveFilter ?: report.effectiveFilter)
             )
         }
     }.flowOn(Dispatchers.Default)
@@ -876,7 +850,7 @@ class MainViewModel internal constructor(
         val rankingSortMetric: RankingSortMetric = RankingSortMetric.BY_TIME
     )
 
-    private data class TimelineConfig(
+    internal data class TimelineConfig(
         val query: TimelineQuery = TimelineQuery(),
         val limit: Int = TIMELINE_PAGE_SIZE
     )
@@ -924,10 +898,6 @@ class MainViewModel internal constructor(
     )
 
     companion object {
-        private const val RANKING_LIMIT = 50
         private const val TIMELINE_PAGE_SIZE = 100
-        private const val DEEP_DIVE_RECENT_LIMIT = 50
-        private const val DEEP_DIVE_TOP_ITEMS_LIMIT = 20
-        private const val INSIGHTS_LIST_LIMIT = 10
     }
 }
