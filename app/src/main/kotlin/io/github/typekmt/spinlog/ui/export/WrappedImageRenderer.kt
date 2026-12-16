@@ -167,9 +167,9 @@ object WrappedImageRenderer {
                 IMAGE_WIDTH.toFloat(),
                 IMAGE_HEIGHT.toFloat(),
                 intArrayOf(
-                    Color.parseColor("#0B1318"),
-                    Color.parseColor("#102420"),
-                    Color.parseColor("#0D1821")
+                    Color.parseColor("#101D21"),
+                    Color.parseColor("#113E3C"),
+                    Color.parseColor("#203238")
                 ),
                 floatArrayOf(0f, 0.55f, 1f),
                 Shader.TileMode.CLAMP
@@ -179,7 +179,7 @@ object WrappedImageRenderer {
 
         // Subtle accent glow circles
         val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(38, 29, 185, 84)
+            color = Color.argb(35, 134, 213, 195)
         }
         canvas.drawCircle(940f, 160f, 260f, glowPaint)
         canvas.drawCircle(140f, 1180f, 220f, glowPaint)
@@ -188,7 +188,7 @@ object WrappedImageRenderer {
         val pad = PAGE_PADDING
         val fullContentWidth = IMAGE_WIDTH - pad * 2f
         val brandPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#1ED760")
+            color = Color.parseColor("#FFE48C")
             textSize = 34f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         }
@@ -202,7 +202,7 @@ object WrappedImageRenderer {
         canvas.drawText(fitTextToWidth(data.periodTitle, periodPaint, fullContentWidth), pad, 174f, periodPaint)
 
         val subtitlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#A5C0B5")
+            color = Color.parseColor("#C0CDD0")
             textSize = 24f
         }
         val rangeLine = data.periodRangeText?.takeIf { it.isNotBlank() }
@@ -220,10 +220,10 @@ object WrappedImageRenderer {
         val cardStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = 2f
-            color = Color.argb(70, 30, 215, 96)
+            color = Color.argb(92, 134, 213, 195)
         }
         val metricLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#9DB6AC")
+            color = Color.parseColor("#B7CFD3")
             textSize = 24f
         }
         val metricValuePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -275,7 +275,7 @@ object WrappedImageRenderer {
             highlightParts.joinToString("  •  ")
         }
         val stripPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#D8F5E3")
+            color = Color.parseColor("#F6F3E8")
             textSize = 24f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         }
@@ -308,7 +308,7 @@ object WrappedImageRenderer {
 
         // 6. Privacy-safe footer
         val footerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#7D998E")
+            color = Color.parseColor("#A9BBC0")
             textSize = 21f
         }
         canvas.drawText(
@@ -416,7 +416,7 @@ object WrappedImageRenderer {
         canvas.drawRoundRect(rect, 28f, 28f, strokePaint)
 
         val headerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#1ED760")
+            color = Color.parseColor("#FFE48C")
             textSize = 26f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         }
@@ -429,7 +429,7 @@ object WrappedImageRenderer {
 
         if (entries.isEmpty()) {
             val emptyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.parseColor("#8CA69C")
+                color = Color.parseColor("#A9BBC0")
                 textSize = 24f
             }
             canvas.drawText("データがありません", rect.left + 26f, rect.top + 112f, emptyPaint)
@@ -437,7 +437,7 @@ object WrappedImageRenderer {
         }
 
         val numPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#1ED760")
+            color = Color.parseColor("#FFE48C")
             textSize = 28f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         }
@@ -471,7 +471,7 @@ object WrappedImageRenderer {
     }
 
     internal fun createRankingMetricPaint(): Paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#A5C0B5")
+        color = Color.parseColor("#C0CDD0")
         textSize = 21f
     }
 

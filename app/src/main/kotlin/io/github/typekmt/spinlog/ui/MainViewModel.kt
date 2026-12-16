@@ -1,5 +1,8 @@
 package io.github.typekmt.spinlog.ui
 
+import io.github.typekmt.spinlog.core.analytics.CalendarTrend
+import kotlinx.coroutines.flow.map
+import java.time.YearMonth
 import android.app.Application
 import android.graphics.Bitmap
 import android.net.Uri
@@ -101,7 +104,8 @@ data class MainUiState(
     val insights: ListeningInsightsReport? = null,
     val isExportingWrapped: Boolean = false,
     val wrappedExportMessage: String? = null,
-    val wrappedExportError: String? = null
+    val wrappedExportError: String? = null,
+    val archiveMonths: Set<YearMonth> = emptySet()
 ) {
     val hasImportBatches: Boolean
         get() = importBatches.isNotEmpty()
@@ -164,11 +168,13 @@ class MainViewModel internal constructor(
      * updates and executed on Dispatchers.Default.
      */
     private val analyticsFlow = combine(
-        repository.observeAllRecords(),
+        repository.observeAllRecords().map { rows ->
+            rows to CalendarTrend.index(rows, queryConfigFlow.value.filter.zoneId)
+        },
         queryConfigFlow,
         timelineConfigFlow,
         deepDiveStackFlow
-    ) { records, config, timelineCfg, deepDiveStack ->
+    ) { (records, monthIndex), config, timelineCfg, deepDiveStack ->
         val activeEntry = deepDiveStack.lastOrNull()
         val activeTarget = activeEntry?.target
         if (records.isEmpty()) {
@@ -250,7 +256,8 @@ class MainViewModel internal constructor(
                 timelinePage = timelinePage,
                 deepDiveTarget = activeTarget,
                 deepDiveReport = deepDiveReport,
-                insights = insights
+                insights = insights,
+                archiveMonths = CalendarTrend.inScope(monthIndex, deepDiveReport?.effectiveFilter ?: report.effectiveFilter)
             )
         }
     }.flowOn(Dispatchers.Default)
@@ -296,6 +303,7 @@ class MainViewModel internal constructor(
             summary = report?.summary,
             yearlyTrends = report?.yearlyTrends.orEmpty(),
             monthlyTrends = report?.monthlyTrends.orEmpty(),
+            archiveMonths = analytics.archiveMonths,
             topTracks = report?.topTracks.orEmpty(),
             topArtists = report?.topArtists.orEmpty(),
             topAlbums = report?.topAlbums.orEmpty(),
@@ -911,7 +919,8 @@ class MainViewModel internal constructor(
         val timelinePage: TimelinePage?,
         val deepDiveTarget: DeepDiveTarget?,
         val deepDiveReport: DeepDiveReport?,
-        val insights: ListeningInsightsReport?
+        val insights: ListeningInsightsReport?,
+        val archiveMonths: Set<YearMonth> = emptySet()
     )
 
     companion object {

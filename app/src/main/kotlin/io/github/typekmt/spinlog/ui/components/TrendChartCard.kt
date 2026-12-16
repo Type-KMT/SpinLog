@@ -1,199 +1,112 @@
 package io.github.typekmt.spinlog.ui.components
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import io.github.typekmt.spinlog.core.model.RankingSortMetric
-import java.util.Locale
-
-data class TrendBarEntry(
-    val shortLabel: String,
-    val fullLabel: String,
-    val playCount: Int,
-    val totalMsPlayed: Long
-)
 
 @Composable
 fun TrendBarChartCard(
     title: String,
     entries: List<TrendBarEntry>,
     metric: RankingSortMetric,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    scopeKey: Any? = null
 ) {
-    if (entries.isEmpty()) {
-        Card(
-            modifier = modifier.fillMaxWidth(),
-            shape = MaterialTheme.shapes.large,
-            colors = CardDefaults.cardColors(
-                containerColor = MaterialTheme.colorScheme.surfaceContainer
-            )
-        ) {
-            Text(
-                text = "選択中の条件に一致する推移データがありません。",
-                modifier = Modifier.padding(20.dp),
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-        return
-    }
-
-    var selectedIndex by remember(entries.size, title) { mutableIntStateOf(entries.lastIndex) }
-    val safeIndex = selectedIndex.coerceIn(0, entries.lastIndex)
-    val selected = entries[safeIndex]
-    val maxVal = entries.maxOf { entry ->
-        if (metric == RankingSortMetric.BY_TIME) entry.totalMsPlayed else entry.playCount.toLong()
-    }.coerceAtLeast(1L)
-
-    val scrollState = rememberScrollState()
-    LaunchedEffect(entries.size, title) {
-        scrollState.scrollTo(scrollState.maxValue)
-    }
-
+    val colors = MaterialTheme.colorScheme
+    val type = MaterialTheme.typography
     Card(
-        modifier = modifier.fillMaxWidth(),
-        shape = MaterialTheme.shapes.extraLarge,
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainer
-        )
+        modifier.fillMaxWidth(), shape = MaterialTheme.shapes.extraLarge,
+        colors = CardDefaults.cardColors(containerColor = colors.surfaceContainer)
     ) {
-        Column(
-            modifier = Modifier.padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleMedium
-                )
-                Surface(
-                    shape = RoundedCornerShape(50),
-                    color = MaterialTheme.colorScheme.secondaryContainer
-                ) {
-                    Text(
-                        text = selected.fullLabel,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer
-                    )
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(title, style = type.titleMedium)
+            if (entries.isEmpty()) {
+                Text("選択中の条件に一致する推移データがありません。", style = type.bodyMedium)
+                return@Column
+            }
+            val monthly = entries.first().month != null
+            val byTime = metric == RankingSortMetric.BY_TIME
+            val expandable = monthly && entries.size > 12 &&
+                entries.zipWithNext().all { (a, b) -> a.month?.plusMonths(1) == b.month }
+            var expanded by rememberSaveable(scopeKey, title, entries.first().fullLabel, entries.last().fullLabel) {
+                mutableStateOf(false)
+            }
+            if (expandable) {
+                TextButton(onClick = { expanded = !expanded }) {
+                    Text(if (expanded) "末尾12か月に戻す" else "期間全体のグラフを見る")
                 }
             }
-
-            // Selected bar callout
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(MaterialTheme.shapes.medium)
-                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = formatHours(selected.totalMsPlayed),
-                    style = MaterialTheme.typography.titleLarge,
-                    color = MaterialTheme.colorScheme.primary
-                )
-                Text(
-                    text = String.format(Locale.US, "%,d 回再生", selected.playCount),
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-
-            // Interactive scrollable pill bar chart
-            val maxBarHeight = 144.dp
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(scrollState)
-                    .padding(top = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.Bottom
-            ) {
-                entries.forEachIndexed { idx, entry ->
-                    val value = if (metric == RankingSortMetric.BY_TIME) {
-                        entry.totalMsPlayed
-                    } else {
-                        entry.playCount.toLong()
-                    }
-                    val fraction = (value.toFloat() / maxVal.toFloat()).coerceIn(0.06f, 1f)
-                    val isSelected = idx == safeIndex
-
-                    Column(
-                        modifier = Modifier
-                            .width(38.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable { selectedIndex = idx }
-                            .padding(vertical = 4.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Bottom
-                    ) {
-                        Box(
-                            modifier = Modifier.height(maxBarHeight),
-                            contentAlignment = Alignment.BottomCenter
+            val periods = if (monthly && !(expanded && expandable)) entries.takeLast(12) else entries
+            key(scopeKey, title, periods) {
+                var selectedLabel by rememberSaveable { mutableStateOf(periods.last().fullLabel) }
+                val current = periods.find { it.fullLabel == selectedLabel } ?: periods.last()
+                val largest = periods.maxOf { it.value(metric) }
+                Text(current.fullLabel, style = type.labelLarge, color = colors.onSurfaceVariant)
+                Text(current.valueLabel, style = type.titleLarge, color = colors.primary)
+                val window = if (periods.size < entries.size) "末尾12暦月・" else ""
+                Text(window + if (byTime) "棒の高さ：再生時間" else "棒の高さ：再生回数", style = type.bodySmall)
+                // Newest starts in view, on the right. A new scope resets selection and scroll.
+                LazyRow(
+                    Modifier.fillMaxWidth().selectableGroup(), reverseLayout = true,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    items(periods.size, key = { periods[periods.lastIndex - it].fullLabel }) { offset ->
+                        val index = periods.lastIndex - offset
+                        val entry = periods[index]
+                        val chosen = current == entry
+                        val value = entry.value(metric)
+                        val label = entry.month?.let {
+                            if (index == 0 || it.monthValue == 1) "${it.year}年\n${entry.shortLabel}" else "\n${entry.shortLabel}"
+                        } ?: entry.shortLabel
+                        Column(
+                            modifier = Modifier.widthIn(min = 52.dp)
+                                .background(if (chosen) colors.secondaryContainer else colors.surfaceContainer, MaterialTheme.shapes.medium)
+                                .selectable(chosen, role = Role.RadioButton, onClick = { selectedLabel = entry.fullLabel })
+                                .semantics { contentDescription = "${entry.fullLabel}、${entry.valueLabel}" }
+                                .padding(4.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .width(24.dp)
-                                    .height(maxBarHeight * fraction)
-                                    .clip(RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp, bottomStart = 4.dp, bottomEnd = 4.dp))
-                                    .background(
-                                        if (isSelected) {
-                                            MaterialTheme.colorScheme.primary
-                                        } else {
-                                            MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
-                                        }
+                            Box(Modifier.height(112.dp), contentAlignment = Alignment.BottomCenter) {
+                                if (value > 0L && !entry.unknown) {
+                                    Box(
+                                        Modifier.width(22.dp).height(112.dp * trendFraction(value, largest))
+                                            .background(if (chosen) colors.primary else colors.secondary, RoundedCornerShape(8.dp))
                                     )
+                                } else {
+                                    Text(when {
+                                        entry.unknown -> "？"
+                                        entry.playCount == 0 -> "0件"
+                                        else -> "0秒"
+                                    }, style = type.labelMedium)
+                                }
+                            }
+                            HorizontalDivider(Modifier.width(38.dp))
+                            Text(
+                                label, style = type.labelMedium, textAlign = TextAlign.Center,
+                                textDecoration = if (chosen) TextDecoration.Underline else TextDecoration.None
                             )
                         }
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Text(
-                            text = entry.shortLabel,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
-                            color = if (isSelected) {
-                                MaterialTheme.colorScheme.onSurface
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                            textAlign = TextAlign.Center,
-                            maxLines = 1
-                        )
                     }
                 }
+                if (monthly) Text(
+                    "取り込んだ履歴のみ。0件は月内に記録があり条件に該当なし、？は範囲内の記録なし。履歴の完全性は不明です。",
+                    style = type.bodySmall, color = colors.onSurfaceVariant
+                )
             }
         }
     }
