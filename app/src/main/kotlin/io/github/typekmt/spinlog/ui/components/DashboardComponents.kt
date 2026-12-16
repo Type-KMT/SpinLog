@@ -42,6 +42,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
@@ -66,7 +67,7 @@ import java.util.Locale
 
 private val DATE_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy/MM/dd", Locale.US)
 
-private val DEVICE_PALETTE = listOf(
+private val DEVICE_PALETTE_DARK = listOf(
     Color(0xFF1ED760), // Primary green
     Color(0xFF66D9EF), // Cyan
     Color(0xFFFFB86C), // Amber
@@ -76,6 +77,13 @@ private val DEVICE_PALETTE = listOf(
     Color(0xFFF1FA8C), // Soft yellow
     Color(0xFFFF5555), // Coral red
     Color(0xFF8B9AA2)  // Slate gray
+)
+
+// Device marks keep their identity when the device order or selected period changes.
+private val DEVICE_PALETTE_LIGHT = listOf(
+    Color(0xFF075B50), Color(0xFF356B96), Color(0xFF9C5B23),
+    Color(0xFF765B93), Color(0xFFA33E70), Color(0xFF33827E),
+    Color(0xFF7E7019), Color(0xFFB0413E), Color(0xFF54666F)
 )
 
 fun formatHours(ms: Long): String {
@@ -414,6 +422,11 @@ fun DeviceBreakdownCard(
     modifier: Modifier = Modifier
 ) {
     if (shares.isEmpty()) return
+    val palette = if (MaterialTheme.colorScheme.surfaceContainer.luminance() > 0.5f) {
+        DEVICE_PALETTE_LIGHT
+    } else {
+        DEVICE_PALETTE_DARK
+    }
     val hasTimeShares = shares.any { it.timeShare != null }
     val trackColor = MaterialTheme.colorScheme.surfaceContainerHighest
 
@@ -452,7 +465,7 @@ fun DeviceBreakdownCard(
                         }
                         if (segWidth > 0f) {
                             drawRect(
-                                color = DEVICE_PALETTE[idx % DEVICE_PALETTE.size],
+                                color = palette[row.deviceFamily.ordinal % palette.size],
                                 topLeft = Offset(x, 0f),
                                 size = Size(segWidth, size.height)
                             )
@@ -469,7 +482,7 @@ fun DeviceBreakdownCard(
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                shares.forEachIndexed { idx, item ->
+                shares.forEach { item ->
                     FlowRow(
                         modifier = Modifier.fillMaxWidth().semantics(mergeDescendants = true) {},
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -483,7 +496,7 @@ fun DeviceBreakdownCard(
                                 modifier = Modifier
                                     .size(10.dp)
                                     .clip(CircleShape)
-                                    .background(DEVICE_PALETTE[idx % DEVICE_PALETTE.size])
+                                    .background(palette[item.deviceFamily.ordinal % palette.size])
                             )
                             Text(
                                 text = deviceFamilyLabel(item.deviceFamily),
