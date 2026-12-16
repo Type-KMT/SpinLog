@@ -1,6 +1,6 @@
 package io.github.typekmt.spinlog.ui
 
-import io.github.typekmt.spinlog.core.analytics.CalendarTrend
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
 import java.time.YearMonth
 import android.app.Application
@@ -8,6 +8,11 @@ import android.graphics.Bitmap
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import io.github.typekmt.spinlog.core.alias.AliasBook
+import io.github.typekmt.spinlog.core.alias.AliasDisplay
+import io.github.typekmt.spinlog.core.analytics.CalendarRangeCompare
+import io.github.typekmt.spinlog.core.analytics.ListeningStories
+import io.github.typekmt.spinlog.core.analytics.ListeningSessions
 import io.github.typekmt.spinlog.core.analytics.SpinLogAnalytics
 import io.github.typekmt.spinlog.core.model.AnalyticsFilter
 import io.github.typekmt.spinlog.core.model.DashboardReport
@@ -18,6 +23,7 @@ import io.github.typekmt.spinlog.core.model.DeviceFamily
 import io.github.typekmt.spinlog.core.model.DeviceShareRow
 import io.github.typekmt.spinlog.core.model.ListeningInsightsReport
 import io.github.typekmt.spinlog.core.model.MonthlyBucket
+import io.github.typekmt.spinlog.core.model.NormalizedPlaybackRecord
 import io.github.typekmt.spinlog.core.model.PeriodSelection
 import io.github.typekmt.spinlog.core.model.PrivacySettings
 import io.github.typekmt.spinlog.core.model.RankedItem
@@ -37,18 +43,29 @@ import io.github.typekmt.spinlog.data.local.SpinLogDatabase
 import io.github.typekmt.spinlog.data.preferences.PrivacyPreferences
 import io.github.typekmt.spinlog.data.repository.ImportOutcome
 import io.github.typekmt.spinlog.data.repository.SpinLogRepository
+import io.github.typekmt.spinlog.ui.alias.AliasPresentation
+import io.github.typekmt.spinlog.ui.components.CalendarRangeOutcome
+import io.github.typekmt.spinlog.ui.components.SessionOutcome
 import io.github.typekmt.spinlog.ui.export.WrappedCardData
 import io.github.typekmt.spinlog.ui.export.WrappedExportOpenException
 import io.github.typekmt.spinlog.ui.export.WrappedExportRenderException
 import io.github.typekmt.spinlog.ui.export.WrappedImageRenderer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.mapLatest
+import java.time.ZoneId
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -105,7 +122,8 @@ data class MainUiState(
     val isExportingWrapped: Boolean = false,
     val wrappedExportMessage: String? = null,
     val wrappedExportError: String? = null,
-    val archiveMonths: Set<YearMonth> = emptySet()
+    val archiveMonths: Set<YearMonth> = emptySet(),
+    val aliasPresentation: AliasPresentation = AliasPresentation.Original
 ) {
     val hasImportBatches: Boolean
         get() = importBatches.isNotEmpty()
@@ -145,8 +163,24 @@ class MainViewModel internal constructor(
         artworkRepository = OEmbedArtworkRepository(application.cacheDir)
     )
 
+    internal data class AliasSession(
+        val book: AliasBook = AliasBook(),
+        val mode: AliasDisplay = AliasDisplay.PREFERRED,
+        val editorOpen: Boolean = false
+    )
+
+    private val aliasSessionFlow = MutableStateFlow(AliasSession())
+    internal val aliasSession = aliasSessionFlow.asStateFlow()
+    internal fun setAliasEditorOpen(open: Boolean) = aliasSessionFlow.update { it.copy(editorOpen = open) }
+    internal fun updateAliasBook(book: AliasBook) = aliasSessionFlow.update { it.copy(book = book) }
+    internal fun updateAliasMode(mode: AliasDisplay) = aliasSessionFlow.update { it.copy(mode = mode) }
+    // Session-only data: no mutation of the archive store or reset transaction.
+    private fun forgetSessionAliases() { aliasSessionFlow.value = AliasSession() }
+
     private val queryConfigFlow = MutableStateFlow(AnalyticsQueryConfig())
     private val timelineConfigFlow = MutableStateFlow(TimelineConfig())
+    // Echo input immediately, independently of the background analytics transform.
+    internal val timelineInput = timelineConfigFlow.asStateFlow()
     private val deepDiveStackFlow = MutableStateFlow<List<DeepDiveEntry>>(emptyList())
     private val importStatusFlow = MutableStateFlow(ImportStatus())
     private val artworkStatusFlow = MutableStateFlow(ArtworkStatus())
@@ -167,17 +201,67 @@ class MainViewModel internal constructor(
      * Heavy analytics, timeline search, and deep dive computations are isolated from progress
      * updates and executed on Dispatchers.Default.
      */
+    private val archiveRows = repository.observeAllRecords()
+        .flowOn(Dispatchers.Default)
+        .shareIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(stopTimeoutMillis = 5_000L, replayExpirationMillis = 0L),
+            replay = 1
+        )
+
+    internal fun calendarComparison(
+        request: CalendarRangeCompare.Request,
+        filter: AnalyticsFilter
+    ): Flow<CalendarRangeOutcome> = archiveRows.map { records ->
+        try {
+            CalendarRangeOutcome.Ready(CalendarRangeCompare.measure(records, filter, request))
+        } catch (_: ArithmeticException) {
+            CalendarRangeOutcome.Unavailable
+        } catch (_: java.time.DateTimeException) {
+            CalendarRangeOutcome.Unavailable
+        }
+    }.flowOn(Dispatchers.Default)
+
+    // This object belongs to one archive emission and a single sequential analytics collector.
+    private class ArchiveWork(val rows: List<NormalizedPlaybackRecord>) {
+        val projection = ArchiveProjection(rows)
+        private var cached: Pair<AliasSession, AliasPresentation>? = null
+        private var searchBook: AliasBook? = null
+        private var search: ((NormalizedPlaybackRecord) -> List<String>)? = null
+
+        fun presentation(session: AliasSession, check: () -> Unit): AliasPresentation {
+            if (!session.book.hasEntries && !session.editorOpen) return AliasPresentation.Original
+            cached?.let { if (it.first.book === session.book && it.first.mode == session.mode) return it.second }
+            return AliasPresentation.build(rows, session.book, session.mode, check).also {
+                cached = session to it
+            }
+        }
+
+        fun nameSearch(book: AliasBook, presentation: AliasPresentation): ((NormalizedPlaybackRecord) -> List<String>)? {
+            if (!book.hasEntries) {
+                searchBook = null
+                search = null
+                return null
+            }
+            if (searchBook !== book) {
+                searchBook = book
+                search = presentation::appendableNames
+            }
+            return search
+        }
+    }
+
     private val analyticsFlow = combine(
-        repository.observeAllRecords().map { rows ->
-            rows to CalendarTrend.index(rows, queryConfigFlow.value.filter.zoneId)
-        },
+        archiveRows.map { rows -> ArchiveWork(rows) },
         queryConfigFlow,
         timelineConfigFlow,
-        deepDiveStackFlow
-    ) { (records, monthIndex), config, timelineCfg, deepDiveStack ->
+        deepDiveStackFlow,
+        aliasSessionFlow
+    ) { work, config, timelineCfg, deepDiveStack, aliases ->
+        val archive = work.projection
         val activeEntry = deepDiveStack.lastOrNull()
         val activeTarget = activeEntry?.target
-        if (records.isEmpty()) {
+        if (archive.isEmpty) {
             if (config.periodSelection != PeriodSelection.AllTime) {
                 queryConfigFlow.update { current ->
                     if (current.periodSelection == config.periodSelection) {
@@ -204,13 +288,7 @@ class MainViewModel internal constructor(
             )
         } else {
             val sortByTime = config.rankingSortMetric == RankingSortMetric.BY_TIME
-            val report = SpinLogAnalytics.computeDashboard(
-                records = records,
-                baseFilter = config.filter,
-                periodSelection = config.periodSelection,
-                sortByTime = sortByTime,
-                rankingLimit = RANKING_LIMIT
-            )
+            val report = archive.dashboard(config.filter, config.periodSelection, sortByTime)
             // Synchronize internal period state if a truly non-existent year fell back to AllTime
             if (report.periodSelection != config.periodSelection) {
                 queryConfigFlow.update { current ->
@@ -221,32 +299,15 @@ class MainViewModel internal constructor(
                     }
                 }
             }
-            val timelinePage = SpinLogAnalytics.queryTimeline(
-                records = records,
-                baseFilter = config.filter,
-                periodSelection = report.periodSelection,
-                query = timelineCfg.query,
-                limit = timelineCfg.limit
-            )
+            val ctx = currentCoroutineContext()
+            val presentation = work.presentation(aliases) { ctx.ensureActive() }
+            val timelinePage = archive.timeline(report, timelineCfg.query, timelineCfg.limit,
+                additionalNames = work.nameSearch(aliases.book, presentation))
             val deepDivePeriod = activeEntry?.periodOverride ?: report.periodSelection
             val deepDiveReport = activeTarget?.let { target ->
-                SpinLogAnalytics.computeDeepDive(
-                    records = records,
-                    target = target,
-                    baseFilter = config.filter,
-                    periodSelection = deepDivePeriod,
-                    sortByTime = sortByTime,
-                    recentLimit = DEEP_DIVE_RECENT_LIMIT,
-                    topSubItemsLimit = DEEP_DIVE_TOP_ITEMS_LIMIT
-                )
+                archive.detail(target, config.filter, deepDivePeriod, sortByTime)
             }
-            val insights = SpinLogAnalytics.computeInsights(
-                records = records,
-                baseFilter = config.filter,
-                periodSelection = report.periodSelection,
-                rediscoveryLimit = INSIGHTS_LIST_LIMIT,
-                lowSkipLimit = INSIGHTS_LIST_LIMIT
-            )
+            val insights = archive.insights(config.filter, report.periodSelection)
             AnalyticsSnapshot(
                 hasAnyRecords = true,
                 config = config.copy(periodSelection = report.periodSelection),
@@ -257,7 +318,8 @@ class MainViewModel internal constructor(
                 deepDiveTarget = activeTarget,
                 deepDiveReport = deepDiveReport,
                 insights = insights,
-                archiveMonths = CalendarTrend.inScope(monthIndex, deepDiveReport?.effectiveFilter ?: report.effectiveFilter)
+                archiveMonths = archive.observedMonths(deepDiveReport?.effectiveFilter ?: report.effectiveFilter),
+                aliasPresentation = presentation
             )
         }
     }.flowOn(Dispatchers.Default)
@@ -304,6 +366,7 @@ class MainViewModel internal constructor(
             yearlyTrends = report?.yearlyTrends.orEmpty(),
             monthlyTrends = report?.monthlyTrends.orEmpty(),
             archiveMonths = analytics.archiveMonths,
+            aliasPresentation = analytics.aliasPresentation,
             topTracks = report?.topTracks.orEmpty(),
             topArtists = report?.topArtists.orEmpty(),
             topAlbums = report?.topAlbums.orEmpty(),
@@ -330,6 +393,36 @@ class MainViewModel internal constructor(
         started = SharingStarted.WhileSubscribed(5_000L),
         initialValue = MainUiState(privacySettings = privacyPreferences.settings.value)
     )
+
+    internal fun listeningSessions(
+        filter: AnalyticsFilter,
+        gap: ListeningSessions.Gap
+    ): Flow<SessionOutcome> = archiveRows.map { rows ->
+        try {
+            SessionOutcome.Ready(ListeningSessions.group(rows, filter, gap))
+        } catch (_: ArithmeticException) {
+            SessionOutcome.Unavailable
+        }
+    }.flowOn(Dispatchers.Default)
+
+    /** Constructed only while the user has opened the stories section. */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    internal fun listeningStories(): Flow<ListeningStories.Report> {
+        var indexedRows: List<NormalizedPlaybackRecord>? = null
+        var indexedZone: ZoneId? = null
+        var index: ListeningStories.Index? = null
+        return combine(archiveRows, uiState.map { it.filter }.distinctUntilChanged()) { rows, filter ->
+            rows to filter
+        }.mapLatest { (rows, filter) ->
+            val ctx = currentCoroutineContext()
+            if (indexedRows !== rows || indexedZone != filter.zoneId) {
+                index = ListeningStories.index(rows, filter.zoneId) { ctx.ensureActive() }
+                indexedRows = rows
+                indexedZone = filter.zoneId
+            }
+            checkNotNull(index).report(filter) { ctx.ensureActive() }
+        }.flowOn(Dispatchers.Default)
+    }
 
     private fun isAnyOperationBusy(): Boolean =
         importStatusFlow.value.isImporting ||
@@ -630,6 +723,8 @@ class MainViewModel internal constructor(
                 // 1. Clear Room database first
                 repository.clearAllData()
                 dbCleared = true
+                // Drop only the in-memory editor after the archive transaction succeeds.
+                forgetSessionAliases()
                 queryConfigFlow.update { it.copy(periodSelection = PeriodSelection.AllTime) }
                 timelineConfigFlow.value = TimelineConfig()
                 deepDiveStackFlow.value = emptyList()
@@ -703,13 +798,13 @@ class MainViewModel internal constructor(
         }
     }
 
-    fun exportWrappedImage(uri: Uri) {
-        exportWrappedImageJob(uri)
+    fun exportWrappedImage(uri: Uri, aggregatesOnly: Boolean = false) {
+        exportWrappedImageJob(uri, aggregatesOnly)
     }
 
-    internal fun exportWrappedImageJob(uri: Uri): Job? {
+    internal fun exportWrappedImageJob(uri: Uri, aggregatesOnly: Boolean = false): Job? {
         if (isAnyOperationBusy()) return null
-        val cardData = WrappedImageRenderer.buildCardData(uiState.value)
+        val cardData = WrappedImageRenderer.buildCardData(uiState.value, aggregatesOnly)
         if (cardData == null) {
             wrappedExportStatusFlow.value = WrappedExportStatus(
                 error = "書き出せる集計データがありません。"
@@ -876,7 +971,7 @@ class MainViewModel internal constructor(
         val rankingSortMetric: RankingSortMetric = RankingSortMetric.BY_TIME
     )
 
-    private data class TimelineConfig(
+    internal data class TimelineConfig(
         val query: TimelineQuery = TimelineQuery(),
         val limit: Int = TIMELINE_PAGE_SIZE
     )
@@ -920,14 +1015,11 @@ class MainViewModel internal constructor(
         val deepDiveTarget: DeepDiveTarget?,
         val deepDiveReport: DeepDiveReport?,
         val insights: ListeningInsightsReport?,
-        val archiveMonths: Set<YearMonth> = emptySet()
+        val archiveMonths: Set<YearMonth> = emptySet(),
+        val aliasPresentation: AliasPresentation = AliasPresentation.Original
     )
 
     companion object {
-        private const val RANKING_LIMIT = 50
         private const val TIMELINE_PAGE_SIZE = 100
-        private const val DEEP_DIVE_RECENT_LIMIT = 50
-        private const val DEEP_DIVE_TOP_ITEMS_LIMIT = 20
-        private const val INSIGHTS_LIST_LIMIT = 10
     }
 }

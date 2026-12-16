@@ -1,7 +1,6 @@
 package io.github.typekmt.spinlog.ui.components
 
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -19,12 +18,17 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import io.github.typekmt.spinlog.core.model.DeepDiveTarget
 import io.github.typekmt.spinlog.core.model.ListeningInsightsReport
@@ -217,7 +221,10 @@ fun WeekdayHourHeatmapCard(
     val maxCellMs = rawMaxCellMs.coerceAtLeast(1L)
     val baseColor = MaterialTheme.colorScheme.primary
     val emptyColor = MaterialTheme.colorScheme.surfaceVariant
-    val cellLookup = insights.weekdayHourMatrix.associateBy { it.dayOfWeekIso to it.hour }
+    val cells = remember(insights.weekdayHourMatrix) {
+        val byTime = insights.weekdayHourMatrix.associateBy { it.dayOfWeekIso to it.hour }
+        List(7) { day -> List(24) { hour -> byTime[day + 1 to hour] } }
+    }
 
     Card(
         modifier = modifier.fillMaxWidth(),
@@ -250,7 +257,7 @@ fun WeekdayHourHeatmapCard(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             InsightScope(insights)
-            Text("左から0時〜23時。高さと濃さは再生時間を示します。曜日を押すと内訳が開きます。",
+            Text("0時〜23時の順。高さと濃さは再生時間を示します。曜日を押すと内訳が開きます。",
                 style = MaterialTheme.typography.bodyMedium)
             var expanded by rememberSaveable(insights.periodSelection, insights.effectiveFilter) { mutableStateOf(0) }
             Row(Modifier.fillMaxWidth().padding(start = 34.dp)) {
@@ -271,18 +278,30 @@ fun WeekdayHourHeatmapCard(
                     Text(WEEKDAY_SHORT_JA[day - 1], Modifier.width(34.dp),
                         style = MaterialTheme.typography.labelLarge,
                         fontWeight = if (open) FontWeight.Bold else FontWeight.Normal)
-                    for (hour in 0..23) {
-                        val ms = cellLookup[day to hour]?.totalMsPlayed ?: 0L
-                        val ratio = (ms.toFloat() / maxCellMs).coerceIn(0f, 1f)
-                        Box(
-                            modifier = Modifier.weight(1f).padding(horizontal = 1.dp)
-                                .height(30.dp).clip(RoundedCornerShape(3.dp))
-                                .background(if (ms > 0L) baseColor.copy(alpha = 0.18f) else emptyColor),
-                            contentAlignment = Alignment.BottomCenter
-                        ) {
+                    // One draw node per day instead of 24 clipped layouts plus 24 fills.
+                    // The day button and the exact text readout stay outside the Canvas.
+                    val hours = cells[day - 1]
+                    Canvas(Modifier.weight(1f).height(30.dp)) {
+                        val slot = size.width / 24f
+                        val inset = minOf(1.dp.toPx(), slot / 4f)
+                        val column = Size(slot - 2 * inset, size.height)
+                        val radius = CornerRadius(minOf(3.dp.toPx(), column.width / 2f))
+                        for (hour in hours.indices) {
+                            val position = if (layoutDirection == LayoutDirection.Rtl) 23 - hour else hour
+                            val origin = Offset(slot * position + inset, 0f)
+                            val ms = hours[hour]?.totalMsPlayed ?: 0L
+                            drawRoundRect(
+                                color = if (ms > 0L) baseColor.copy(alpha = 0.18f) else emptyColor,
+                                topLeft = origin, size = column, cornerRadius = radius
+                            )
                             if (ms > 0L) {
-                                Box(Modifier.fillMaxWidth().height((30f * ratio).dp)
-                                    .background(baseColor.copy(alpha = 0.4f + 0.6f * ratio)))
+                                val ratio = (ms.toFloat() / maxCellMs).coerceIn(0f, 1f)
+                                clipRect(top = size.height * (1f - ratio)) {
+                                    drawRoundRect(
+                                        color = baseColor.copy(alpha = 0.4f + 0.6f * ratio),
+                                        topLeft = origin, size = column, cornerRadius = radius
+                                    )
+                                }
                             }
                         }
                     }
@@ -290,7 +309,7 @@ fun WeekdayHourHeatmapCard(
                 if (open) {
                     Text("${WEEKDAY_SHORT_JA[day - 1]}曜日の内訳", Modifier.semantics { heading() })
                     for (hour in 0..23) {
-                        cellLookup[day to hour]?.let { HourReadingRow(hour, it.playCount, it.totalMsPlayed) }
+                        cells[day - 1][hour]?.let { HourReadingRow(hour, it.playCount, it.totalMsPlayed) }
                     }
                 }
             }
@@ -306,7 +325,9 @@ fun WeekdayHourHeatmapCard(
 fun RediscoveryCard(
     insights: ListeningInsightsReport,
     onOpenDeepDive: (DeepDiveTarget) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    displayNames: (DeepDiveTarget.Track) -> Pair<String, String?> =
+        { it.displayTitle to it.displaySubtitle }
 ) {
     val durationLabel = if (insights.effectiveFilter.minMsPlayed > 0L) {
         "${insights.effectiveFilter.minMsPlayed / 1000L}秒以上"
@@ -343,6 +364,8 @@ fun RediscoveryCard(
                 )
             } else {
                 insights.rediscoveryTracks.take(6).forEach { item ->
+                    val target = DeepDiveTarget.Track(item.key, item.title, item.subtitle)
+                    val (title, subtitle) = displayNames(target)
                     val lastDate = Instant.ofEpochMilli(item.lastPlayedEpochMs)
                         .atZone(insights.effectiveFilter.zoneId)
                         .format(REDISCOVERY_DATE_FORMATTER)
@@ -351,19 +374,13 @@ fun RediscoveryCard(
                             .fillMaxWidth()
                             .clip(MaterialTheme.shapes.medium)
                             .clickable {
-                                onOpenDeepDive(
-                                    DeepDiveTarget.Track(
-                                        itemKey = item.key,
-                                        displayTitle = item.title,
-                                        displaySubtitle = item.subtitle
-                                    )
-                                )
+                                onOpenDeepDive(target)
                             },
                         color = MaterialTheme.colorScheme.surfaceContainer
                     ) {
                         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(item.title, style = MaterialTheme.typography.titleMedium)
-                            item.subtitle?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+                            Text(title, style = MaterialTheme.typography.titleMedium)
+                            subtitle?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
                             Text("最終記録 $lastDate ・ 最新記録まで${item.daysSinceLastPlay}日")
                             Text("${listeningDurationLabel(item.totalMsPlayed)} ・ ${item.playCount}回",
                                 color = MaterialTheme.colorScheme.primary)
@@ -382,7 +399,9 @@ fun RediscoveryCard(
 fun LowSkipFavoritesCard(
     insights: ListeningInsightsReport,
     onOpenDeepDive: (DeepDiveTarget) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    displayNames: (DeepDiveTarget.Track) -> Pair<String, String?> =
+        { it.displayTitle to it.displaySubtitle }
 ) {
     val detailFilterNote = if (insights.effectiveFilter.minMsPlayed > 0L) {
         "（詳細画面では現在設定中の ${insights.effectiveFilter.minMsPlayed / 1000L} 秒以上フィルタが適用されるため、件数やスキップ率が異なる場合があります）"
@@ -419,25 +438,21 @@ fun LowSkipFavoritesCard(
                 )
             } else {
                 insights.lowSkipFavorites.take(6).forEach { item ->
+                    val target = DeepDiveTarget.Track(item.key, item.title, item.subtitle)
+                    val (title, subtitle) = displayNames(target)
                     val rateText = String.format(Locale.US, "%.1f%%", item.skipRate * 100.0)
                     Surface(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(MaterialTheme.shapes.medium)
                             .clickable {
-                                onOpenDeepDive(
-                                    DeepDiveTarget.Track(
-                                        itemKey = item.key,
-                                        displayTitle = item.title,
-                                        displaySubtitle = item.subtitle
-                                    )
-                                )
+                                onOpenDeepDive(target)
                             },
                         color = MaterialTheme.colorScheme.surfaceContainer
                     ) {
                         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(item.title, style = MaterialTheme.typography.titleMedium)
-                            item.subtitle?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+                            Text(title, style = MaterialTheme.typography.titleMedium)
+                            subtitle?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
                             Text("スキップ $rateText ・ ${item.skipCount}回 / 判定あり${item.knownSkipCount}回",
                                 color = MaterialTheme.colorScheme.primary)
                         }

@@ -13,40 +13,50 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -64,7 +74,7 @@ import java.util.Locale
 
 private val DATE_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy/MM/dd", Locale.US)
 
-private val DEVICE_PALETTE = listOf(
+private val DEVICE_PALETTE_DARK = listOf(
     Color(0xFF1ED760), // Primary green
     Color(0xFF66D9EF), // Cyan
     Color(0xFFFFB86C), // Amber
@@ -74,6 +84,13 @@ private val DEVICE_PALETTE = listOf(
     Color(0xFFF1FA8C), // Soft yellow
     Color(0xFFFF5555), // Coral red
     Color(0xFF8B9AA2)  // Slate gray
+)
+
+// Device marks keep their identity when the device order or selected period changes.
+private val DEVICE_PALETTE_LIGHT = listOf(
+    Color(0xFF075B50), Color(0xFF356B96), Color(0xFF9C5B23),
+    Color(0xFF765B93), Color(0xFFA33E70), Color(0xFF33827E),
+    Color(0xFF7E7019), Color(0xFFB0413E), Color(0xFF54666F)
 )
 
 fun formatHours(ms: Long): String {
@@ -155,6 +172,13 @@ fun deviceFamilyLabel(family: DeviceFamily): String = when (family) {
     DeviceFamily.OTHER -> "その他"
 }
 
+private val QUICK_PERIODS = listOf(
+    PeriodSelection.AllTime,
+    PeriodSelection.Last30Days,
+    PeriodSelection.Last90Days,
+    PeriodSelection.Last365Days
+)
+
 @Composable
 fun PeriodSelectorStrip(
     selected: PeriodSelection,
@@ -163,61 +187,101 @@ fun PeriodSelectorStrip(
     scopeCaption: String? = null,
     modifier: Modifier = Modifier
 ) {
-    val options = buildList {
-        add(PeriodSelection.AllTime)
-        add(PeriodSelection.Last30Days)
-        add(PeriodSelection.Last90Days)
-        add(PeriodSelection.Last365Days)
-        availableYears.forEach { add(PeriodSelection.SpecificYear(it)) }
+    var showPicker by rememberSaveable { mutableStateOf(false) }
+    val colors = MaterialTheme.colorScheme
+    val type = MaterialTheme.typography
+    Surface(
+        modifier = modifier.fillMaxWidth().heightIn(min = 56.dp).semantics { role = Role.Button },
+        onClick = { showPicker = true },
+        shape = MaterialTheme.shapes.large,
+        color = colors.surfaceContainerLow
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("対象期間", style = type.labelLarge, color = colors.onSurfaceVariant)
+                Text(periodSelectionLabel(selected), style = type.titleMedium)
+                if (!scopeCaption.isNullOrBlank()) {
+                    Text(scopeCaption, style = type.bodySmall, color = colors.onSurfaceVariant)
+                }
+            }
+            Text("変更", style = type.labelLarge, color = colors.primary)
+        }
     }
 
-    val selectedIndex = options.indexOf(selected).coerceAtLeast(0)
-    val strip = rememberLazyListState(initialFirstVisibleItemIndex = selectedIndex)
-    LaunchedEffect(selectedIndex, selected) {
-        val layout = strip.layoutInfo
-        val cell = layout.visibleItemsInfo.firstOrNull { it.index == selectedIndex }
-        if (cell == null || cell.offset < 0 || cell.offset + cell.size > layout.viewportEndOffset) {
-            strip.scrollToItem(selectedIndex)
+    if (showPicker) {
+        val years = remember(availableYears) { availableYears.distinct().sortedDescending() }
+        fun choose(period: PeriodSelection) {
+            showPicker = false
+            if (period != selected) onSelect(period)
         }
-    }
-    Column(
-        modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(4.dp)
-    ) {
-        LazyRow(
-            state = strip,
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            itemsIndexed(options, key = { _, option -> periodSelectionLabel(option) }) { _, option ->
-                val isSelected = option == selected
-                FilterChip(
-                    selected = isSelected,
-                    onClick = { onSelect(option) },
-                    shape = if (isSelected) RoundedCornerShape(50) else RoundedCornerShape(10.dp),
-                    leadingIcon = if (isSelected) {
-                        { Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onPrimary) }
-                    } else null,
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = MaterialTheme.colorScheme.primary,
-                        selectedLabelColor = MaterialTheme.colorScheme.onPrimary
-                    ),
-                    label = {
+        AlertDialog(
+            onDismissRequest = { showPicker = false },
+            title = { Text("対象期間を選ぶ") },
+            text = {
+                LazyColumn(
+                    modifier = Modifier.fillMaxWidth().heightIn(max = 400.dp).selectableGroup(),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    item(key = "presets", contentType = "title") {
                         Text(
-                            text = periodSelectionLabel(option),
-                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                            text = "よく使う期間",
+                            modifier = Modifier.semantics { heading() },
+                            style = type.labelLarge
                         )
                     }
-                )
-            }
-        }
-        if (!scopeCaption.isNullOrBlank()) {
-            Text(
-                text = scopeCaption,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
+                    items(QUICK_PERIODS, key = { periodSelectionLabel(it) }, contentType = { "option" }) { period ->
+                        PeriodPickerOption(period, selected) { choose(period) }
+                    }
+                    if (years.isNotEmpty()) {
+                        item(key = "years", contentType = "title") {
+                            Text(
+                                text = "記録のある年",
+                                modifier = Modifier.padding(top = 8.dp).semantics { heading() },
+                                style = type.labelLarge
+                            )
+                        }
+                        items(years, key = { it }, contentType = { "option" }) { year ->
+                            val period = PeriodSelection.SpecificYear(year)
+                            PeriodPickerOption(period, selected) { choose(period) }
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showPicker = false }) { Text("閉じる") } }
+        )
+    }
+}
+
+@Composable
+private fun PeriodPickerOption(
+    period: PeriodSelection,
+    selected: PeriodSelection,
+    onChoose: () -> Unit
+) {
+    val active = period == selected
+    val colors = MaterialTheme.colorScheme
+    val shape = MaterialTheme.shapes.small
+    Row(
+        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+            .clip(shape)
+            .background(if (active) colors.secondaryContainer else colors.surfaceContainerHigh)
+            .selectable(selected = active, role = Role.RadioButton, onClick = onChoose)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = periodSelectionLabel(period),
+            modifier = Modifier.weight(1f),
+            color = if (active) colors.onSecondaryContainer else colors.onSurface,
+            style = MaterialTheme.typography.bodyLarge,
+            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal
+        )
+        if (active) Icon(Icons.Rounded.Check, contentDescription = null, tint = colors.onSecondaryContainer)
     }
 }
 
@@ -410,6 +474,11 @@ fun DeviceBreakdownCard(
     modifier: Modifier = Modifier
 ) {
     if (shares.isEmpty()) return
+    val palette = if (MaterialTheme.colorScheme.surfaceContainer.luminance() > 0.5f) {
+        DEVICE_PALETTE_LIGHT
+    } else {
+        DEVICE_PALETTE_DARK
+    }
     val hasTimeShares = shares.any { it.timeShare != null }
     val trackColor = MaterialTheme.colorScheme.surfaceContainerHighest
 
@@ -448,7 +517,7 @@ fun DeviceBreakdownCard(
                         }
                         if (segWidth > 0f) {
                             drawRect(
-                                color = DEVICE_PALETTE[idx % DEVICE_PALETTE.size],
+                                color = palette[row.deviceFamily.ordinal % palette.size],
                                 topLeft = Offset(x, 0f),
                                 size = Size(segWidth, size.height)
                             )
@@ -465,7 +534,7 @@ fun DeviceBreakdownCard(
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                shares.forEachIndexed { idx, item ->
+                shares.forEach { item ->
                     FlowRow(
                         modifier = Modifier.fillMaxWidth().semantics(mergeDescendants = true) {},
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -479,7 +548,7 @@ fun DeviceBreakdownCard(
                                 modifier = Modifier
                                     .size(10.dp)
                                     .clip(CircleShape)
-                                    .background(DEVICE_PALETTE[idx % DEVICE_PALETTE.size])
+                                    .background(palette[item.deviceFamily.ordinal % palette.size])
                             )
                             Text(
                                 text = deviceFamilyLabel(item.deviceFamily),
@@ -525,7 +594,9 @@ fun RankingRowCard(
     } else {
         0f
     }
-    val (firstValue, secondValue) = rankingValueLabels(item, sortMetric)
+    val (firstValue, secondValue) = remember(item.totalMsPlayed, item.playCount, sortMetric) {
+        rankingValueLabels(item, sortMetric)
+    }
     val shape = RoundedCornerShape(18.dp)
     val tap = if (onClick != null) {
         Modifier.clickable(onClickLabel = "詳細を開く", role = Role.Button, onClick = onClick)
@@ -541,19 +612,18 @@ fun RankingRowCard(
             .padding(horizontal = 12.dp, vertical = 14.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Surface(
-            shape = RoundedCornerShape(8.dp, 8.dp, 18.dp, 18.dp),
-            color = if (rank <= 3) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh,
-            contentColor = if (rank <= 3) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
-        ) {
-            Box(modifier = Modifier.widthIn(min = 36.dp).padding(6.dp), contentAlignment = Alignment.Center) {
-                Text(
-                    text = "$rank",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.ExtraBold
-                )
-            }
-        }
+        Text(
+            text = "$rank",
+            modifier = Modifier.widthIn(min = 36.dp)
+                .background(
+                    if (rank <= 3) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh,
+                    RoundedCornerShape(8.dp, 8.dp, 18.dp, 18.dp)
+                ).padding(6.dp),
+            textAlign = TextAlign.Center,
+            color = if (rank <= 3) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.ExtraBold
+        )
         Column(
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(4.dp)

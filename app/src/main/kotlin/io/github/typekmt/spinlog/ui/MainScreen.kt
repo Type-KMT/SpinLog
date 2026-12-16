@@ -68,10 +68,16 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.github.typekmt.spinlog.core.analytics.ListeningSessions
 import io.github.typekmt.spinlog.core.model.DeepDiveTarget
 import io.github.typekmt.spinlog.core.model.PeriodSelection
 import io.github.typekmt.spinlog.core.model.RankingCategory
 import io.github.typekmt.spinlog.core.model.RankingSortMetric
+import io.github.typekmt.spinlog.ui.alias.AliasEditorDialog
+import io.github.typekmt.spinlog.ui.alias.AliasPresentation
+import io.github.typekmt.spinlog.ui.components.CalendarRangeDialog
+import io.github.typekmt.spinlog.ui.components.ListeningStoriesCard
+import io.github.typekmt.spinlog.ui.components.ListeningSessionsCard
 import io.github.typekmt.spinlog.ui.components.DeepDiveContent
 import io.github.typekmt.spinlog.ui.components.DeviceBreakdownCard
 import io.github.typekmt.spinlog.ui.components.TimelineTabContent
@@ -162,14 +168,18 @@ private enum class TrendGranularity(val label: String) {
 private val IMPORT_TIME_FORMATTER: DateTimeFormatter =
     DateTimeFormatter.ofPattern("yyyy/MM/dd HH:mm", Locale.US)
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun MainScreen(viewModel: MainViewModel) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     var selectedTab by rememberSaveable { mutableStateOf(MainTab.OVERVIEW) }
     var trendGranularity by rememberSaveable { mutableStateOf(TrendGranularity.MONTHLY) }
+    var showAliasDialog by rememberSaveable { mutableStateOf(false) }
     var showResetDialog by remember { mutableStateOf(false) }
     var showWrappedExportDialog by remember { mutableStateOf(false) }
+    var wrappedAggregatesOnly by rememberSaveable { mutableStateOf(false) }
+    var pendingWrappedMode by rememberSaveable { mutableStateOf<Boolean?>(null) }
+    var wrappedPickerUnavailable by remember { mutableStateOf(false) }
     val isBusy = state.isBusy
     val branch = resolveMainScreenBranch(state, selectedTab)
     // A different dataset window must not restore one of its old scroll/selection slots.
@@ -180,6 +190,7 @@ fun MainScreen(viewModel: MainViewModel) {
     // When batches exist with 0 valid playback records, open Data tab so results, history, and reset are immediately reachable
     LaunchedEffect(state.hasAnyRecords, state.hasImportBatches) {
         if (hadRecords && !state.hasAnyRecords) {
+            showAliasDialog = false
             MainTab.entries.forEach { tabState.removeState(it.name) }
             selectedTab = MainTab.OVERVIEW
         }
@@ -206,17 +217,19 @@ fun MainScreen(viewModel: MainViewModel) {
     val wrappedExportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("image/png")
     ) { uri: Uri? ->
-        if (uri != null) {
-            viewModel.exportWrappedImage(uri)
-        }
+        val mode = pendingWrappedMode
+        pendingWrappedMode = null
+        if (uri != null && mode != null) viewModel.exportWrappedImage(uri, mode)
     }
 
     val requestWrappedExport = {
         if (!state.isBusy) {
+            wrappedAggregatesOnly = false
             showWrappedExportDialog = true
         }
     }
 
+    LaunchedEffect(showAliasDialog) { viewModel.setAliasEditorOpen(showAliasDialog) }
     val activeDeepDive = state.deepDiveReport
     BackHandler(enabled = state.deepDiveTarget != null) {
         if (showDetailSettings) showDetailSettings = false else viewModel.navigateBackFromDeepDive()
@@ -234,7 +247,7 @@ fun MainScreen(viewModel: MainViewModel) {
                 TopAppBar(
                     title = {
                         Text(
-                            text = activeDeepDive.target.displayTitle,
+                            text = state.aliasPresentation.targetTitle(activeDeepDive.target),
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
@@ -299,6 +312,7 @@ fun MainScreen(viewModel: MainViewModel) {
         if (branch.surface == MainScreenSurface.DEEP_DIVE && activeDeepDive != null) {
             DeepDiveContent(
                 report = activeDeepDive,
+                aliases = state.aliasPresentation,
                 onOpenDataSettings = { showDetailSettings = true },
                 archiveMonths = state.archiveMonths,
                 archiveEarliestEpochMs = state.archiveEarliestEpochMs,
@@ -402,8 +416,11 @@ fun MainScreen(viewModel: MainViewModel) {
                                     .padding(innerPadding)
                             )
                         } else {
+                            val input by viewModel.timelineInput.collectAsStateWithLifecycle()
                             TimelineTabContent(
                                 state = state,
+                                input = input.query,
+                                requestedLimit = input.limit,
                                 onSelectPeriod = viewModel::selectPeriod,
                                 onToggle30s = viewModel::toggleMinDuration30s,
                                 onTogglePodcasts = viewModel::toggleIncludePodcasts,
@@ -425,6 +442,7 @@ fun MainScreen(viewModel: MainViewModel) {
                         isBusy = isBusy,
                         onImportClick = launchFilePicker,
                         onResetRequest = { showResetDialog = true },
+                        onOpenAliasEditor = { showAliasDialog = true },
                         onToggleOfflineOnly = viewModel::setOfflineOnlyMode,
                         onToggleOEmbedOptIn = viewModel::setOEmbedArtworkOptIn,
                         onClearArtworkCache = viewModel::clearArtworkCache,
@@ -434,6 +452,27 @@ fun MainScreen(viewModel: MainViewModel) {
                     )
                 }
             }
+        }
+    }
+
+    if (showAliasDialog && state.hasAnyRecords && !state.isClearing) {
+        val session by viewModel.aliasSession.collectAsStateWithLifecycle()
+        if (state.aliasPresentation === AliasPresentation.Original) {
+            AlertDialog(
+                onDismissRequest = { showAliasDialog = false },
+                title = { Text("表示名") },
+                text = { Text("対象を準備中…") },
+                confirmButton = { TextButton(onClick = { showAliasDialog = false }) { Text("閉じる") } }
+            )
+        } else {
+            AliasEditorDialog(
+                members = state.aliasPresentation.members,
+                book = session.book,
+                mode = session.mode,
+                onBookChange = viewModel::updateAliasBook,
+                onModeChange = viewModel::updateAliasMode,
+                onDismiss = { showAliasDialog = false }
+            )
         }
     }
 
@@ -467,20 +506,35 @@ fun MainScreen(viewModel: MainViewModel) {
             onDismissRequest = { showWrappedExportDialog = false },
             title = { Text("Wrapped PNG を書き出す前に") },
             text = {
-                Text(
-                    "対象：選択期間の集計と最大各5件（曲・アーティスト、${sortLabel(state.rankingSortMetric)}）。\n\n" +
-                        "画像は端末内だけでローカル生成され、SpinLog 自身は外部通信を行いません（オフライン専用モードの契約は維持されます）。\n\n" +
-                        "・画像には曲名・アーティスト名・聴取統計が含まれます（IPアドレスやアカウントIDは含まれません）。\n" +
-                        "・次の保存先選択（SAF）で Google Drive などのクラウド対応保存先を選ぶと、選択先プロバイダによりクラウド同期される場合があります。\n" +
-                        "・厳密な端末内保存を希望する場合は、端末内ローカルフォルダ（ダウンロード等）を選択してください。",
-                    modifier = Modifier.verticalScroll(rememberScrollState())
-                )
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("選択期間の集計を、端末でPNGにします。載せる情報を選べます。")
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ChoiceChip("ランキング付き", !wrappedAggregatesOnly) { wrappedAggregatesOnly = false }
+                        ChoiceChip("集計だけ", wrappedAggregatesOnly) { wrappedAggregatesOnly = true }
+                    }
+                    Text(if (wrappedAggregatesOnly) {
+                        "期間・フィルター・合計値だけを載せます。曲名・歌手名・ピーク時間帯・最多曜日・端末名は表示しません。"
+                    } else {
+                        "曲・アーティストの原文名を各最大5件（${sortLabel(state.rankingSortMetric)}）と、ピーク時間帯・最多曜日・端末名を載せます。"
+                    })
+                    Text(
+                        "IPアドレスやアカウントIDは含めません。Google Driveなどを保存先に選ぶと同期されることがあります。端末内だけに残すなら、ダウンロードなどローカルの保存先を選んでください。",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
             },
             confirmButton = {
                 TextButton(
                     onClick = {
                         showWrappedExportDialog = false
-                        wrappedExportLauncher.launch("spinlog_wrapped.png")
+                        val summaryOnly = wrappedAggregatesOnly
+                        pendingWrappedMode = summaryOnly
+                        try {
+                            wrappedExportLauncher.launch(if (summaryOnly) "spinlog_summary.png" else "spinlog_wrapped.png")
+                        } catch (_: android.content.ActivityNotFoundException) {
+                            pendingWrappedMode = null
+                            wrappedPickerUnavailable = true
+                        }
                     },
                     enabled = !state.isBusy && state.summary != null
                 ) {
@@ -495,13 +549,22 @@ fun MainScreen(viewModel: MainViewModel) {
         )
     }
 
+    if (wrappedPickerUnavailable) {
+        AlertDialog(
+            onDismissRequest = { wrappedPickerUnavailable = false },
+            title = { Text("保存先を開けませんでした") },
+            text = { Text("この端末でファイル選択が利用可能か確認してください。書き出しは行っていません。") },
+            confirmButton = { TextButton(onClick = { wrappedPickerUnavailable = false }) { Text("閉じる") } }
+        )
+    }
+
     if (showResetDialog) {
         AlertDialog(
             onDismissRequest = { showResetDialog = false },
             title = { Text("取り込みデータを初期化しますか？") },
             text = {
                 Text(
-                    "端末内DBに保存された再生履歴・取り込み履歴およびアートワークキャッシュをすべて削除します。元のZIPファイルや、すでにユーザーが書き出し保存したWrapped PNG画像は削除されません。",
+                    "端末内DBに保存された再生履歴・取り込み履歴および画像キャッシュを削除し、このセッションの表示名も戻します。元のZIP、書き出した名前のファイルやPNGは削除されません。",
                     modifier = Modifier.verticalScroll(rememberScrollState())
                 )
             },
@@ -685,7 +748,7 @@ private fun OverviewTabContent(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         if (state.isImporting || state.isClearing) {
-            item {
+            item(key = "progress", contentType = "progress") {
                 ImportProgressCard(
                     processedCount = state.importingProcessedCount,
                     isClearing = state.isClearing
@@ -694,10 +757,10 @@ private fun OverviewTabContent(
         }
 
         state.errorMessage?.let { err ->
-            item { ErrorBannerCard(message = err) }
+            item(key = "error", contentType = "error") { ErrorBannerCard(message = err) }
         }
 
-        item {
+        item(key = "period", contentType = "period") {
             PeriodSelectorStrip(
                 selected = state.periodSelection,
                 availableYears = state.availableYears,
@@ -705,7 +768,7 @@ private fun OverviewTabContent(
             )
         }
 
-        item {
+        item(key = "filters", contentType = "filters") {
             FilterChipRow(
                 filter = state.filter,
                 onToggleMin30s = viewModel::toggleMinDuration30s,
@@ -715,7 +778,7 @@ private fun OverviewTabContent(
         }
 
         state.summary?.let { summary ->
-            item {
+            item(key = "summary", contentType = "summary") {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     HeroSummaryCard(
                         summary = summary,
@@ -723,23 +786,25 @@ private fun OverviewTabContent(
                         scopeCaption = scopeCaption
                     )
                     state.topTracks.firstOrNull()?.let { item ->
-                        ListeningBookmark(item, state.rankingSortMetric) {
+                        val (label, subtitle) = state.aliasPresentation.rankedLabels(item, RankingCategory.TRACKS)
+                        ListeningBookmark(item.copy(title = label, subtitle = subtitle), state.rankingSortMetric) {
                             viewModel.openDeepDive(DeepDiveTarget.Track(item.key, item.title, item.subtitle))
                         }
                     }
                 }
             }
-            item { MetricStatGrid(summary = summary) }
-            item {
+            item(key = "metrics", contentType = "metrics") { MetricStatGrid(summary = summary) }
+            item(key = "months", contentType = "chart") {
                 TrendBarChartCard(
                     title = "月別の再生時間",
                     entries = rememberCalendarEntries(state),
                     metric = RankingSortMetric.BY_TIME,
-                    scopeKey = state.filter
+                    scopeKey = state.filter,
+                    comparisonFilter = state.filter
                 )
                 TextButton(onClick = onOpenTrends) { Text("月ごとの内訳とインサイトを見る") }
             }
-            item {
+            item(key = "wrapped", contentType = "wrapped") {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     OutlinedButton(
                         enabled = !state.isBusy && !state.isExportingWrapped,
@@ -765,7 +830,7 @@ private fun OverviewTabContent(
         }
 
         if (state.yearlyTrends.isNotEmpty()) {
-            item {
+            item(key = "years", contentType = "chart") {
                 TrendBarChartCard(
                     title = "年別の再生時間",
                     entries = rememberYearlyEntries(state),
@@ -776,20 +841,20 @@ private fun OverviewTabContent(
         }
 
         if (state.deviceShares.isNotEmpty()) {
-            item {
+            item(key = "devices", contentType = "devices") {
                 DeviceBreakdownCard(shares = state.deviceShares)
             }
         }
 
         if (state.topArtists.isNotEmpty()) {
-            item {
+            item(key = "artists", contentType = "heading") {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "アーティスト上位${state.topArtists.take(5).size}件\n${sortLabel(state.rankingSortMetric)}",
+                        text = "アーティスト上位${minOf(5, state.topArtists.size)}件\n${sortLabel(state.rankingSortMetric)}",
                         modifier = Modifier.weight(1f).semantics { heading() },
                         style = MaterialTheme.typography.titleMedium
                     )
@@ -802,10 +867,11 @@ private fun OverviewTabContent(
             val maxVal = topFive.firstOrNull()?.let {
                 if (state.rankingSortMetric == RankingSortMetric.BY_TIME) it.totalMsPlayed else it.playCount.toLong()
             } ?: 1L
-            itemsIndexed(topFive, key = { _, item -> "overview_${item.key}" }) { idx, item ->
+            itemsIndexed(topFive, key = { _, item -> "overview_${item.key}" }, contentType = { _, _ -> "ranking" }) { idx, item ->
+                val (label, subtitle) = state.aliasPresentation.rankedLabels(item, RankingCategory.ARTISTS)
                 RankingRowCard(
                     rank = idx + 1,
-                    item = item,
+                    item = item.copy(title = label, subtitle = subtitle),
                     maxMetricValue = maxVal,
                     sortMetric = state.rankingSortMetric,
                     onClick = {
@@ -820,7 +886,7 @@ private fun OverviewTabContent(
             }
         }
 
-        item { Spacer(modifier = Modifier.height(12.dp)) }
+        item(key = "end", contentType = "spacer") { Spacer(modifier = Modifier.height(12.dp)) }
     }
 }
 
@@ -833,6 +899,22 @@ private fun TrendsTabContent(
     onGranularityChange: (TrendGranularity) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    var sessionsOpen by rememberSaveable { mutableStateOf(false) }
+    var sessionsGap by rememberSaveable { mutableStateOf(ListeningSessions.Gap.DEFAULT.name) }
+    val gap = ListeningSessions.Gap.valueOf(sessionsGap)
+    // Above the virtualized list: a scroll past this card must not restart the archive scan.
+    val sessions = if (sessionsOpen) {
+        key(viewModel, state.filter, gap) {
+            val stream = remember { viewModel.listeningSessions(state.filter, gap) }
+            stream.collectAsStateWithLifecycle(initialValue = null).value
+        }
+    } else null
+    var storiesExpanded by rememberSaveable { mutableStateOf(false) }
+    val stories = if (storiesExpanded) {
+        val storyFlow = remember(viewModel) { viewModel.listeningStories() }
+        storyFlow.collectAsStateWithLifecycle(initialValue = null).value
+    } else null
+    var showCalendarComparison by rememberSaveable { mutableStateOf(false) }
     val scopeCaption = formatPeriodScopeCaption(
         periodSelection = state.periodSelection,
         effectiveFilter = state.filter,
@@ -855,7 +937,7 @@ private fun TrendsTabContent(
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        item {
+        item(key = "period", contentType = "period") {
             PeriodSelectorStrip(
                 selected = state.periodSelection,
                 availableYears = state.availableYears,
@@ -864,7 +946,7 @@ private fun TrendsTabContent(
             )
         }
 
-        item {
+        item(key = "filters", contentType = "filters") {
             FilterChipRow(
                 filter = state.filter,
                 onToggleMin30s = viewModel::toggleMinDuration30s,
@@ -873,7 +955,7 @@ private fun TrendsTabContent(
             )
         }
 
-        item {
+        item(key = "granularity", contentType = "selectors") {
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(14.dp)
@@ -890,23 +972,30 @@ private fun TrendsTabContent(
             }
         }
 
-        item {
+        item(key = "trend", contentType = "chart") {
             TrendBarChartCard(
                 title = if (granularity == TrendGranularity.YEARLY) "年別推移" else "月別推移",
                 entries = entries,
                 metric = state.rankingSortMetric,
-                scopeKey = state.filter
+                scopeKey = state.filter,
+                comparisonFilter = state.filter
             )
         }
 
+        item(key = "calendar-compare", contentType = "shortcut") {
+            OutlinedButton(onClick = { showCalendarComparison = true }, enabled = !state.isBusy) {
+                Text("日付を指定して比べる")
+            }
+        }
+
         if (entries.isNotEmpty()) {
-            item {
+            item(key = "expand", contentType = "expand") {
                 OutlinedButton(onClick = { expanded = !expanded }) {
                     Text(if (expanded) "期間別内訳を閉じる" else "期間別内訳を見る（新しい順・${entries.size}件）")
                 }
             }
             if (expanded) {
-                itemsIndexed(entries.asReversed(), key = { _, e -> "trend_${e.fullLabel}" }) { _, entry ->
+                itemsIndexed(entries.asReversed(), key = { _, e -> "trend_${e.fullLabel}" }, contentType = { _, _ -> "trend-row" }) { _, entry ->
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -925,37 +1014,73 @@ private fun TrendsTabContent(
             }
         }
 
+        item(key = "stories", contentType = "story-controls") {
+            OutlinedButton(onClick = { storiesExpanded = !storiesExpanded }, enabled = !state.isBusy) {
+                Text(if (storiesExpanded) "聴取のしおりを閉じる" else "聴取のしおりを見る")
+            }
+        }
+        if (storiesExpanded) {
+            item(key = "story-content", contentType = "story") {
+                stories?.takeIf { it.filter == state.filter }?.let {
+                    ListeningStoriesCard(
+                        report = it,
+                        onOpenTrack = { target -> viewModel.openDeepDive(target) },
+                        displayNames = { track -> state.aliasPresentation.targetTitle(track.target) to
+                            state.aliasPresentation.targetSubtitle(track.target) }
+                    )
+                } ?: Text("聴取のしおりを集計中…", style = MaterialTheme.typography.bodyMedium)
+            }
+        }
+
+        item(key = "listening-sessions", contentType = "story") {
+            ListeningSessionsCard(
+                filter = state.filter, active = sessionsOpen, gap = gap, outcome = sessions,
+                onActive = { sessionsOpen = it }, onGap = { sessionsGap = it.name }
+            )
+        }
+
         state.insights?.let { insights ->
-            item {
+            item(key = "insights", contentType = "heading") {
                 Text(
                     text = "インサイト",
                     modifier = Modifier.semantics { heading() },
                     style = MaterialTheme.typography.headlineSmall
                 )
             }
-            item {
+            item(key = "clock", contentType = "clock") {
                 ListeningClockCard(insights = insights)
             }
-            item {
+            item(key = "heatmap", contentType = "heatmap") {
                 WeekdayHourHeatmapCard(insights = insights)
             }
-            item {
+            item(key = "rediscovery", contentType = "rediscovery") {
                 RediscoveryCard(
                     insights = insights,
                     onOpenDeepDive = { target ->
                         viewModel.openDeepDive(target, PeriodSelection.AllTime)
-                    }
+                    },
+                    displayNames = { state.aliasPresentation.targetTitle(it) to state.aliasPresentation.targetSubtitle(it) }
                 )
             }
-            item {
+            item(key = "low-skip", contentType = "low-skip") {
                 LowSkipFavoritesCard(
                     insights = insights,
-                    onOpenDeepDive = viewModel::openDeepDive
+                    onOpenDeepDive = viewModel::openDeepDive,
+                    displayNames = { state.aliasPresentation.targetTitle(it) to state.aliasPresentation.targetSubtitle(it) }
                 )
             }
         }
 
-        item { Spacer(modifier = Modifier.height(12.dp)) }
+        item(key = "end", contentType = "spacer") { Spacer(modifier = Modifier.height(12.dp)) }
+    }
+
+    if (showCalendarComparison && state.hasAnyRecords) {
+        CalendarRangeDialog(
+            archiveLatestEpochMs = state.archiveLatestEpochMs,
+            filter = state.filter,
+            load = { request -> viewModel.calendarComparison(request, state.filter) },
+            onClose = { showCalendarComparison = false }
+        )
     }
 }
 
@@ -986,7 +1111,7 @@ private fun RankingsTabContent(
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        item {
+        item(key = "period", contentType = "period") {
             PeriodSelectorStrip(
                 selected = state.periodSelection,
                 availableYears = state.availableYears,
@@ -995,7 +1120,7 @@ private fun RankingsTabContent(
             )
         }
 
-        item {
+        item(key = "filters", contentType = "filters") {
             FilterChipRow(
                 filter = state.filter,
                 onToggleMin30s = viewModel::toggleMinDuration30s,
@@ -1004,7 +1129,7 @@ private fun RankingsTabContent(
             )
         }
 
-        item {
+        item(key = "categories", contentType = "selectors") {
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -1029,7 +1154,7 @@ private fun RankingsTabContent(
         }
 
         if (items.isEmpty()) {
-            item {
+            item(key = "empty", contentType = "empty") {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = MaterialTheme.shapes.large,
@@ -1046,10 +1171,11 @@ private fun RankingsTabContent(
                 }
             }
         } else {
-            itemsIndexed(items, key = { _, item -> "rank_${state.rankingCategory.name}_${item.key}" }) { idx, item ->
+            itemsIndexed(items, key = { _, item -> "rank_${state.rankingCategory.name}_${item.key}" }, contentType = { _, _ -> "ranking" }) { idx, item ->
+                val (label, subtitle) = state.aliasPresentation.rankedLabels(item, state.rankingCategory)
                 RankingRowCard(
                     rank = idx + 1,
-                    item = item,
+                    item = item.copy(title = label, subtitle = subtitle),
                     maxMetricValue = maxMetric,
                     sortMetric = state.rankingSortMetric,
                     onClick = {
@@ -1075,7 +1201,7 @@ private fun RankingsTabContent(
             }
         }
 
-        item { Spacer(modifier = Modifier.height(12.dp)) }
+        item(key = "end", contentType = "spacer") { Spacer(modifier = Modifier.height(12.dp)) }
     }
 }
 
@@ -1095,6 +1221,7 @@ private fun DataTabContent(
     isBusy: Boolean,
     onImportClick: () -> Unit,
     onResetRequest: () -> Unit,
+    onOpenAliasEditor: () -> Unit,
     onToggleOfflineOnly: (Boolean) -> Unit,
     onToggleOEmbedOptIn: (Boolean) -> Unit,
     onClearArtworkCache: () -> Unit,
@@ -1187,6 +1314,23 @@ private fun DataTabContent(
             )
         }
 
+        if (state.hasAnyRecords) {
+            item(key = "display-names", contentType = "settings") {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = MaterialTheme.shapes.large,
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)
+                ) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("表示名", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
+                        Text("原文と再生履歴は変更しません。調整を残すには、表示名のファイルを書き出してください。",
+                            style = MaterialTheme.typography.bodySmall)
+                        OutlinedButton(enabled = !isBusy, onClick = onOpenAliasEditor) { Text("曲・歌手・アルバムの表示名を調整") }
+                    }
+                }
+            }
+        }
+
         if (state.hasAnyRecords || state.hasImportBatches) {
             item {
                 Surface(
@@ -1216,7 +1360,7 @@ private fun DataTabContent(
                     style = MaterialTheme.typography.titleMedium
                 )
             }
-            itemsIndexed(state.importBatches, key = { _, b -> "batch_${b.id}" }) { _, batch ->
+            itemsIndexed(state.importBatches, key = { _, b -> "batch_${b.id}" }, contentType = { _, _ -> "import" }) { _, batch ->
                 val dateText = Instant.ofEpochMilli(batch.importedAtEpochMs)
                     .atZone(ZoneId.systemDefault())
                     .format(IMPORT_TIME_FORMATTER)
