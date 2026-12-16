@@ -17,6 +17,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
+import io.github.typekmt.spinlog.core.model.AnalyticsFilter
 import io.github.typekmt.spinlog.core.model.RankingSortMetric
 
 @Composable
@@ -25,7 +26,8 @@ fun TrendBarChartCard(
     entries: List<TrendBarEntry>,
     metric: RankingSortMetric,
     modifier: Modifier = Modifier,
-    scopeKey: Any? = null
+    scopeKey: Any? = null,
+    comparisonFilter: AnalyticsFilter? = null
 ) {
     val colors = MaterialTheme.colorScheme
     val type = MaterialTheme.typography
@@ -57,6 +59,7 @@ fun TrendBarChartCard(
             val periods = remember(entries, expanded) {
                 if (monthly && !(expanded && expandable)) entries.takeLast(12) else entries
             }
+            val comparisonAnchor = rememberSaveable(scopeKey, title) { mutableStateOf<String?>(null) }
             key(scopeKey, title, periods) {
                 var selectedLabel by rememberSaveable { mutableStateOf(periods.last().fullLabel) }
                 val current = periods.find { it.fullLabel == selectedLabel } ?: periods.last()
@@ -108,6 +111,9 @@ fun TrendBarChartCard(
                             )
                         }
                     }
+                }
+                if (monthly && periods.size > 1 && comparisonFilter != null) {
+                    PeriodComparison(current, entries, comparisonFilter, comparisonAnchor)
                 }
                 if (monthly) Text(
                     "取り込んだ履歴のみ。0件は月内に記録があり条件に該当なし、？は範囲内の記録なし。履歴の完全性は不明です。",

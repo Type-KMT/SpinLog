@@ -200,7 +200,8 @@ private fun DetailList(
                         title = if (months.isEmpty()) "月別推移" else "月別推移（末尾${months.size}か月）",
                         entries = months,
                         metric = sortMetric,
-                        scopeKey = scopeKey
+                        scopeKey = scopeKey,
+                        comparisonFilter = report.effectiveFilter
                     )
                 }
             }

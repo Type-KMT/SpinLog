@@ -738,7 +738,8 @@ private fun OverviewTabContent(
                     title = "月別の再生時間",
                     entries = rememberCalendarEntries(state),
                     metric = RankingSortMetric.BY_TIME,
-                    scopeKey = state.filter
+                    scopeKey = state.filter,
+                    comparisonFilter = state.filter
                 )
                 TextButton(onClick = onOpenTrends) { Text("月ごとの内訳とインサイトを見る") }
             }
@@ -898,7 +899,8 @@ private fun TrendsTabContent(
                 title = if (granularity == TrendGranularity.YEARLY) "年別推移" else "月別推移",
                 entries = entries,
                 metric = state.rankingSortMetric,
-                scopeKey = state.filter
+                scopeKey = state.filter,
+                comparisonFilter = state.filter
             )
         }
 

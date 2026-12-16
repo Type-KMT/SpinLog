@@ -13,7 +13,10 @@ data class TrendBarEntry(
     val playCount: Int,
     val totalMsPlayed: Long,
     val month: YearMonth? = null,
-    val unknown: Boolean = false
+    val unknown: Boolean = false,
+    val calendarPoint: CalendarTrend.Point? = null,
+    val archiveStart: Long? = null,
+    val archiveEnd: Long? = null
 ) {
     val valueLabel: String get() = when {
         unknown -> "観測範囲不明"
@@ -25,7 +28,7 @@ data class TrendBarEntry(
         if (metric == RankingSortMetric.BY_TIME) totalMsPlayed else playCount.toLong()
 }
 
-private fun exactDuration(ms: Long) = buildString {
+internal fun exactDuration(ms: Long) = buildString {
     if (ms >= 3_600_000) append("${ms / 3_600_000}時間")
     if (ms >= 60_000) append("${ms / 60_000 % 60}分")
     append(ms / 1000 % 60)
@@ -47,7 +50,8 @@ fun calendarTrendEntries(
     TrendBarEntry(
         "${m.monthValue}月", "${m.year}年${m.monthValue}月",
         point.bucket?.playCount ?: 0, point.bucket?.totalMsPlayed ?: 0L,
-        month = m, unknown = !point.hasArchiveRows
+        month = m, unknown = !point.hasArchiveRows,
+        calendarPoint = point, archiveStart = archiveStart, archiveEnd = archiveEnd
     )
 }
 
