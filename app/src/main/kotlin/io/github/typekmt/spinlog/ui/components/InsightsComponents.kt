@@ -325,7 +325,9 @@ fun WeekdayHourHeatmapCard(
 fun RediscoveryCard(
     insights: ListeningInsightsReport,
     onOpenDeepDive: (DeepDiveTarget) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    displayNames: (DeepDiveTarget.Track) -> Pair<String, String?> =
+        { it.displayTitle to it.displaySubtitle }
 ) {
     val durationLabel = if (insights.effectiveFilter.minMsPlayed > 0L) {
         "${insights.effectiveFilter.minMsPlayed / 1000L}秒以上"
@@ -362,6 +364,8 @@ fun RediscoveryCard(
                 )
             } else {
                 insights.rediscoveryTracks.take(6).forEach { item ->
+                    val target = DeepDiveTarget.Track(item.key, item.title, item.subtitle)
+                    val (title, subtitle) = displayNames(target)
                     val lastDate = Instant.ofEpochMilli(item.lastPlayedEpochMs)
                         .atZone(insights.effectiveFilter.zoneId)
                         .format(REDISCOVERY_DATE_FORMATTER)
@@ -370,19 +374,13 @@ fun RediscoveryCard(
                             .fillMaxWidth()
                             .clip(MaterialTheme.shapes.medium)
                             .clickable {
-                                onOpenDeepDive(
-                                    DeepDiveTarget.Track(
-                                        itemKey = item.key,
-                                        displayTitle = item.title,
-                                        displaySubtitle = item.subtitle
-                                    )
-                                )
+                                onOpenDeepDive(target)
                             },
                         color = MaterialTheme.colorScheme.surfaceContainer
                     ) {
                         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(item.title, style = MaterialTheme.typography.titleMedium)
-                            item.subtitle?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+                            Text(title, style = MaterialTheme.typography.titleMedium)
+                            subtitle?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
                             Text("最終記録 $lastDate ・ 最新記録まで${item.daysSinceLastPlay}日")
                             Text("${listeningDurationLabel(item.totalMsPlayed)} ・ ${item.playCount}回",
                                 color = MaterialTheme.colorScheme.primary)
@@ -401,7 +399,9 @@ fun RediscoveryCard(
 fun LowSkipFavoritesCard(
     insights: ListeningInsightsReport,
     onOpenDeepDive: (DeepDiveTarget) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    displayNames: (DeepDiveTarget.Track) -> Pair<String, String?> =
+        { it.displayTitle to it.displaySubtitle }
 ) {
     val detailFilterNote = if (insights.effectiveFilter.minMsPlayed > 0L) {
         "（詳細画面では現在設定中の ${insights.effectiveFilter.minMsPlayed / 1000L} 秒以上フィルタが適用されるため、件数やスキップ率が異なる場合があります）"
@@ -438,25 +438,21 @@ fun LowSkipFavoritesCard(
                 )
             } else {
                 insights.lowSkipFavorites.take(6).forEach { item ->
+                    val target = DeepDiveTarget.Track(item.key, item.title, item.subtitle)
+                    val (title, subtitle) = displayNames(target)
                     val rateText = String.format(Locale.US, "%.1f%%", item.skipRate * 100.0)
                     Surface(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(MaterialTheme.shapes.medium)
                             .clickable {
-                                onOpenDeepDive(
-                                    DeepDiveTarget.Track(
-                                        itemKey = item.key,
-                                        displayTitle = item.title,
-                                        displaySubtitle = item.subtitle
-                                    )
-                                )
+                                onOpenDeepDive(target)
                             },
                         color = MaterialTheme.colorScheme.surfaceContainer
                     ) {
                         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(item.title, style = MaterialTheme.typography.titleMedium)
-                            item.subtitle?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+                            Text(title, style = MaterialTheme.typography.titleMedium)
+                            subtitle?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
                             Text("スキップ $rateText ・ ${item.skipCount}回 / 判定あり${item.knownSkipCount}回",
                                 color = MaterialTheme.colorScheme.primary)
                         }

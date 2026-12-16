@@ -249,15 +249,15 @@ fun TimelineTabContent(
                             Text(playedAtText, style = MaterialTheme.typography.labelLarge,
                                 color = MaterialTheme.colorScheme.primary)
                             Text(
-                                text = record.displayTitle,
+                                text = state.aliasPresentation.title(record),
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 3,
                                 overflow = TextOverflow.Ellipsis
                             )
                             val creatorAndAlbum = buildString {
-                                append(record.displayCreator)
-                                record.albumName?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                                append(state.aliasPresentation.creator(record))
+                                state.aliasPresentation.album(record)?.trim()?.takeIf { it.isNotEmpty() }?.let {
                                     append(" ・ ")
                                     append(it)
                                 }

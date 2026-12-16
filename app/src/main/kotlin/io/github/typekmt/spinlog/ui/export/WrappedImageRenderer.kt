@@ -44,7 +44,8 @@ data class WrappedCardData(
     val topDeviceText: String?,
     val topArtists: List<WrappedRankEntry>,
     val topTracks: List<WrappedRankEntry>,
-    val periodRangeText: String? = null
+    val periodRangeText: String? = null,
+    val aggregatesOnly: Boolean = false
 )
 
 internal class WrappedExportOpenException(
@@ -75,7 +76,7 @@ object WrappedImageRenderer {
     private val DATE_FORMATTER: DateTimeFormatter =
         DateTimeFormatter.ofPattern("yyyy/MM/dd", Locale.US)
 
-    fun buildCardData(state: MainUiState): WrappedCardData? {
+    fun buildCardData(state: MainUiState, aggregatesOnly: Boolean = false): WrappedCardData? {
         val summary = state.summary ?: return null
         val zoneId = state.filter.zoneId
         val periodTitle = when (val p = state.periodSelection) {
@@ -121,7 +122,7 @@ object WrappedImageRenderer {
             if (state.filter.minMsPlayed > 0L) add("${state.filter.minMsPlayed / 1000L}秒以上") else add("全再生")
             if (state.filter.includePodcasts) add("ポッドキャスト含む")
             if (!state.filter.includeVideoTracks) add("動画除く")
-            add(sortLabel)
+            if (!aggregatesOnly) add(sortLabel)
         }
         val peakHourText = state.insights?.peakHour?.let { h ->
             String.format(Locale.US, "%02d:00–%02d:59", h, h)
@@ -137,16 +138,17 @@ object WrappedImageRenderer {
             totalPlaysText = String.format(Locale.US, "%,d 回", summary.totalPlays),
             uniqueArtistsText = String.format(Locale.US, "%,d 組", summary.uniqueCreators),
             uniqueTracksText = String.format(Locale.US, "%,d 曲", summary.uniqueTitles),
-            peakHourText = peakHourText,
-            peakWeekdayText = peakWeekdayText,
-            topDeviceText = topDeviceText,
-            topArtists = state.topArtists.take(5).map { item ->
+            peakHourText = peakHourText.takeUnless { aggregatesOnly },
+            peakWeekdayText = peakWeekdayText.takeUnless { aggregatesOnly },
+            topDeviceText = topDeviceText.takeUnless { aggregatesOnly },
+            aggregatesOnly = aggregatesOnly,
+            topArtists = (if (aggregatesOnly) emptyList() else state.topArtists.take(5)).map { item ->
                 WrappedRankEntry(
                     title = item.title,
                     metricText = String.format(Locale.US, "%.1fh / %d回", item.totalHours, item.playCount)
                 )
             },
-            topTracks = state.topTracks.take(5).map { item ->
+            topTracks = (if (aggregatesOnly) emptyList() else state.topTracks.take(5)).map { item ->
                 WrappedRankEntry(
                     title = item.title,
                     metricText = String.format(Locale.US, "%.1fh / %d回", item.totalHours, item.playCount)
@@ -265,12 +267,14 @@ object WrappedImageRenderer {
         val stripRect = RectF(pad, stripTop, IMAGE_WIDTH - pad, stripTop + 88f)
         canvas.drawRoundRect(stripRect, 24f, 24f, cardPaint)
         val highlightParts = buildList {
-            data.peakHourText?.let { add("ピーク時間帯: $it") }
-            data.peakWeekdayText?.let { add("最多曜日: $it") }
-            data.topDeviceText?.let { add("主力端末: $it") }
+            if (!data.aggregatesOnly) {
+                data.peakHourText?.let { add("ピーク時間帯: $it") }
+                data.peakWeekdayText?.let { add("最多曜日: $it") }
+                data.topDeviceText?.let { add("主力端末: $it") }
+            }
         }
         val stripText = if (highlightParts.isEmpty()) {
-            "ローカル再生履歴サマリー"
+            if (data.aggregatesOnly) "集計だけを表示" else "ローカル再生履歴サマリー"
         } else {
             highlightParts.joinToString("  •  ")
         }
@@ -289,22 +293,36 @@ object WrappedImageRenderer {
         // 5. Top 5 Artists & Top 5 Tracks side-by-side cards
         val rankTop = stripTop + 88f + 26f
         val rankHeight = 524f
-        drawRankingColumn(
-            canvas = canvas,
-            rect = RectF(pad, rankTop, pad + colWidth, rankTop + rankHeight),
-            title = "TOP 5 ARTISTS",
-            entries = data.topArtists,
-            cardPaint = cardPaint,
-            strokePaint = cardStroke
-        )
-        drawRankingColumn(
-            canvas = canvas,
-            rect = RectF(pad + colWidth + gap, rankTop, IMAGE_WIDTH - pad, rankTop + rankHeight),
-            title = "TOP 5 TRACKS",
-            entries = data.topTracks,
-            cardPaint = cardPaint,
-            strokePaint = cardStroke
-        )
+        if (data.aggregatesOnly) {
+            val rect = RectF(pad, rankTop, IMAGE_WIDTH - pad, rankTop + rankHeight)
+            canvas.drawRoundRect(rect, 28f, 28f, cardPaint)
+            canvas.drawRoundRect(rect, 28f, 28f, cardStroke)
+            canvas.drawText(
+                fitTextToWidth("私の聴取記録", metricValuePaint, fullContentWidth - 64f),
+                pad + 32f, rankTop + 98f, metricValuePaint
+            )
+            canvas.drawText(
+                fitTextToWidth("曲名・歌手名・ピーク時間・端末名は非表示", metricLabelPaint, fullContentWidth - 64f),
+                pad + 32f, rankTop + 158f, metricLabelPaint
+            )
+        } else {
+            drawRankingColumn(
+                canvas = canvas,
+                rect = RectF(pad, rankTop, pad + colWidth, rankTop + rankHeight),
+                title = "TOP 5 ARTISTS",
+                entries = data.topArtists,
+                cardPaint = cardPaint,
+                strokePaint = cardStroke
+            )
+            drawRankingColumn(
+                canvas = canvas,
+                rect = RectF(pad + colWidth + gap, rankTop, IMAGE_WIDTH - pad, rankTop + rankHeight),
+                title = "TOP 5 TRACKS",
+                entries = data.topTracks,
+                cardPaint = cardPaint,
+                strokePaint = cardStroke
+            )
+        }
 
         // 6. Privacy-safe footer
         val footerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
