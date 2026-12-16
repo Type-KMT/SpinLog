@@ -6,6 +6,9 @@ import java.util.Locale
 
 private typealias AliasKey = Pair<String, AliasField>
 
+private fun AliasTarget.hasTrackId(): Boolean =
+    SpotifyLinks.parse(trackUri)?.let { it.entityType == SpotifyEntityType.TRACK && it.spotifyUri == trackUri } == true
+
 /**
  * Immutable, in-memory overlay, independent of the playback store.
  * Use complete, distinct archive members (not the visible page or representative track).
@@ -73,7 +76,7 @@ class AliasBook private constructor(private val rows: Map<AliasKey, AliasEntry>)
         return imported.groupBy { it.token to it.field }.mapNotNull { (key, entries) ->
             val entry = entries.singleOrNull() ?: return@mapNotNull null
             val member = byToken[entry.token] ?: return@mapNotNull null
-            entry.takeIf { key !in rows && member.original(entry.field) != null }
+            entry.takeIf { key !in rows && member.original(entry.field) != null && member.hasTrackId() }
         }
     }
 
@@ -93,10 +96,7 @@ class AliasBook private constructor(private val rows: Map<AliasKey, AliasEntry>)
     fun observedTitles(members: Iterable<AliasTarget>): List<AliasEntry> {
         val exact = members.distinctBy { it.token }.filter {
             it.artist?.isNotBlank() == true && it.album?.isNotBlank() == true &&
-                it.title?.isNotBlank() == true && it.trackUri != null &&
-                SpotifyLinks.parse(it.trackUri)?.let { link ->
-                    link.entityType == SpotifyEntityType.TRACK && link.spotifyUri == it.trackUri
-                } == true
+                it.title?.isNotBlank() == true && it.hasTrackId()
         }
         return exact.groupBy { it.media to it.trackUri }.values.mapNotNull { variants ->
             if (variants.size != 2) return@mapNotNull null

@@ -106,6 +106,18 @@ class AliasBookTest {
         assertNull(approved.value(b, TRACK))
     }
 
+    @Test fun missingOrNonCanonicalTrackIdNeverQualifiesForBulkApproval() {
+        for (uri in listOf(null, "spotify:artist:Sample1", "spotify:track:Sample1 ", "malformed")) {
+            val member = target(sample.copy(spotifyTrackUri = uri))
+            val manual = empty.edit(listOf(member), ARTIST, "手動のみ")
+            assertEquals("手動のみ", manual.value(member, ARTIST))
+            assertTrue(empty.offers(listOf(member), manual.entries).isEmpty())
+            assertThrows(IllegalArgumentException::class.java) {
+                empty.approve(listOf(member), manual.entries)
+            }
+        }
+    }
+
     @Test fun dictionaryBatchHandles965WithoutMergingIdentities() {
         val members = (1..965).map { i ->
             target(sample.copy(artistName = "test$i", spotifyTrackUri = "spotify:track:sample$i"))
