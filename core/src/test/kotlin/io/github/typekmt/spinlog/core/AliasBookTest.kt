@@ -118,6 +118,34 @@ class AliasBookTest {
         }
     }
 
+    @Test fun transferRecoversNoUriEntryOnceOnlyAfterExactIndividualReview() {
+        val member = target(sample.copy(spotifyTrackUri = null))
+        val saved = empty.edit(listOf(member), ARTIST, "承認済みの別表示")
+        val imported = AliasTransfer.decode(AliasTransfer.encode(saved.entries))
+        val entry = imported.single()
+        assertTrue(empty.offers(listOf(member), imported).isEmpty())
+        assertEquals(listOf(entry), empty.manualRecoveryRows(listOf(member), imported))
+        assertTrue(empty.entries.isEmpty())
+        val recovered = empty.recoverIndividually(member, entry)
+        assertEquals(saved.entries, recovered.entries)
+        assertTrue(recovered.manualRecoveryRows(listOf(member), imported).isEmpty())
+        assertThrows(IllegalArgumentException::class.java) { recovered.recoverIndividually(member, entry) }
+    }
+
+    @Test fun individualRecoveryRejectsDifferentRecordMissingFieldAndAmbiguousFile() {
+        val member = target(sample.copy(spotifyTrackUri = null))
+        val different = target(sample.copy(spotifyTrackUri = null, artistName = "Another Artist"))
+        val entry = AliasEntry(member.token, ARTIST, "別表示")
+        assertTrue(empty.manualRecoveryRows(listOf(different), listOf(entry)).isEmpty())
+        assertTrue(empty.manualRecoveryRows(listOf(member), listOf(entry, entry.copy(value = "競合"))).isEmpty())
+        assertThrows(IllegalArgumentException::class.java) { empty.recoverIndividually(different, entry) }
+        assertThrows(IllegalArgumentException::class.java) { empty.recoverIndividually(a, AliasEntry(a.token, ARTIST, "強いID")) }
+        val missing = target(sample.copy(spotifyTrackUri = null, artistName = null))
+        assertThrows(IllegalArgumentException::class.java) {
+            empty.recoverIndividually(missing, AliasEntry(missing.token, ARTIST, "欠損"))
+        }
+    }
+
     @Test fun dictionaryBatchHandles965WithoutMergingIdentities() {
         val members = (1..965).map { i ->
             target(sample.copy(artistName = "test$i", spotifyTrackUri = "spotify:track:sample$i"))

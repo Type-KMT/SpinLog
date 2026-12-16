@@ -18,6 +18,8 @@ class AliasBook private constructor(private val rows: Map<AliasKey, AliasEntry>)
     constructor() : this(emptyMap())
 
     val entries: List<AliasEntry> get() = rows.values.toList()
+    val hasEntries: Boolean get() = rows.isNotEmpty()
+    val size: Int get() = rows.size
 
     fun value(target: AliasTarget, field: AliasField): String? = rows[target.token to field]?.value
 
@@ -79,6 +81,30 @@ class AliasBook private constructor(private val rows: Map<AliasKey, AliasEntry>)
             entry.takeIf { key !in rows && member.original(entry.field) != null && member.hasTrackId() }
         }
     }
+
+    /**
+     * File-only recovery for rows without a verified track URI. These records are not suggestions:
+     * the caller must display the exact raw track/credit/album and confirm each separately.
+     */
+    fun manualRecoveryRows(members: Iterable<AliasTarget>, imported: Collection<AliasEntry>): List<AliasEntry> {
+        require(imported.size <= AliasTransfer.MAX_ENTRIES)
+        val byToken = members.associateBy { it.token }
+        return imported.groupBy { it.token to it.field }.mapNotNull { (_, values) ->
+            val entry = values.singleOrNull() ?: return@mapNotNull null
+            val target = byToken[entry.token] ?: return@mapNotNull null
+            entry.takeIf { canRecoverIndividually(target, it) }
+        }
+    }
+
+    /** Recover one reviewed exact match; never overwrite an existing edit or apply a batch. */
+    fun recoverIndividually(target: AliasTarget, entry: AliasEntry): AliasBook {
+        require(canRecoverIndividually(target, entry))
+        return edit(listOf(target), entry.field, entry.value)
+    }
+
+    private fun canRecoverIndividually(target: AliasTarget, entry: AliasEntry): Boolean =
+        target.token == entry.token && !target.hasTrackId() && target.original(entry.field) != null &&
+            value(target, entry.field) == null
 
     /** Recheck at approval. One stale selection rejects the whole batch, never overwrites edits. */
     fun approve(members: Iterable<AliasTarget>, selected: Collection<AliasEntry>): AliasBook {
