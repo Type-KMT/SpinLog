@@ -59,7 +59,7 @@ fun TrendBarChartCard(
             val periods = remember(entries, expanded) {
                 if (monthly && !(expanded && expandable)) entries.takeLast(12) else entries
             }
-            val comparisonAnchor = rememberSaveable(scopeKey, title) { mutableStateOf<String?>(null) }
+            val comparisonAnchor = rememberSaveable(scopeKey, title, entries) { mutableStateOf<String?>(null) }
             key(scopeKey, title, periods) {
                 var selectedLabel by rememberSaveable { mutableStateOf(periods.last().fullLabel) }
                 val current = periods.find { it.fullLabel == selectedLabel } ?: periods.last()
