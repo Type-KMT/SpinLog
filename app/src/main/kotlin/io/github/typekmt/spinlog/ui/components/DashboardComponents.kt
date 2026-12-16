@@ -21,6 +21,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -33,6 +34,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -60,6 +62,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.typekmt.spinlog.core.analytics.CalendarRangeCompare
 import io.github.typekmt.spinlog.core.model.AnalyticsFilter
 import io.github.typekmt.spinlog.core.model.DeviceFamily
 import io.github.typekmt.spinlog.core.model.DeviceShareRow
@@ -128,6 +131,7 @@ fun periodSelectionLabel(selection: PeriodSelection): String = when (selection) 
     PeriodSelection.Last90Days -> "直近90日"
     PeriodSelection.Last365Days -> "直近365日"
     is PeriodSelection.SpecificYear -> "${selection.year}年"
+    is PeriodSelection.CustomRange -> "指定期間"
 }
 
 fun formatPeriodScopeCaption(
@@ -151,6 +155,12 @@ fun formatPeriodScopeCaption(
                 "対象期間: $range（履歴最新日 $anchor 基準）"
             } else {
                 null
+            }
+        }
+        is PeriodSelection.CustomRange -> buildString {
+            append("対象期間: ${periodSelection.first.format(DATE_FORMATTER)} 〜 ${periodSelection.last.format(DATE_FORMATTER)}")
+            customArchiveNote(periodSelection, zone, archiveEarliestEpochMs, archiveLatestEpochMs)?.let {
+                append("・"); append(it)
             }
         }
         is PeriodSelection.SpecificYear -> {
@@ -188,6 +198,7 @@ fun PeriodSelectorStrip(
     modifier: Modifier = Modifier
 ) {
     var showPicker by rememberSaveable { mutableStateOf(false) }
+    var showCustom by rememberSaveable { mutableStateOf(false) }
     val colors = MaterialTheme.colorScheme
     val type = MaterialTheme.typography
     Surface(
@@ -236,6 +247,12 @@ fun PeriodSelectorStrip(
                     items(QUICK_PERIODS, key = { periodSelectionLabel(it) }, contentType = { "option" }) { period ->
                         PeriodPickerOption(period, selected) { choose(period) }
                     }
+                    item(key = "custom", contentType = "option") {
+                        TextButton(
+                            onClick = { showPicker = false; showCustom = true },
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                        ) { Text("開始日と終了日を指定") }
+                    }
                     if (years.isNotEmpty()) {
                         item(key = "years", contentType = "title") {
                             Text(
@@ -252,6 +269,36 @@ fun PeriodSelectorStrip(
                 }
             },
             confirmButton = { TextButton(onClick = { showPicker = false }) { Text("閉じる") } }
+        )
+    }
+    if (showCustom) {
+        val initial = selected as? PeriodSelection.CustomRange
+        var first by rememberSaveable { mutableStateOf(initial?.first?.toString().orEmpty()) }
+        var last by rememberSaveable { mutableStateOf(initial?.last?.toString().orEmpty()) }
+        val parsed = remember(first, last) { CalendarRangeCompare.parse(first, last) }
+        AlertDialog(
+            onDismissRequest = { showCustom = false },
+            title = { Text("日付を指定") },
+            text = {
+                Column(
+                    Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text("YYYY-MM-DDで入力。開始日と終了日の両方を含みます。")
+                    OutlinedTextField(first, { first = it.take(10) }, label = { Text("開始日") }, singleLine = true)
+                    OutlinedTextField(last, { last = it.take(10) }, label = { Text("終了日") }, singleLine = true)
+                    if (parsed == null && first.length == 10 && last.length == 10) {
+                        Text("日付とその順序を確認してください。", color = colors.error)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = parsed != null, onClick = {
+                    parsed?.let { onSelect(PeriodSelection.CustomRange(it.start, it.endInclusive)) }
+                    showCustom = false
+                }) { Text("この期間を表示") }
+            },
+            dismissButton = { TextButton(onClick = { showCustom = false }) { Text("キャンセル") } }
         )
     }
 }
@@ -606,11 +653,13 @@ fun RankingRowCard(
     Row(
         modifier = modifier
             .fillMaxWidth()
+            .heightIn(min = 56.dp)
             .clip(shape)
             .background(MaterialTheme.colorScheme.surfaceContainer)
             .then(tap)
-            .padding(horizontal = 12.dp, vertical = 14.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
             text = "$rank",
@@ -626,18 +675,18 @@ fun RankingRowCard(
         )
         Column(
             modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
+            verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             Text(
                 text = item.title,
-                style = MaterialTheme.typography.titleLarge.copy(fontSize = 18.sp),
-                maxLines = 3,
+                style = MaterialTheme.typography.titleMedium,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
             item.subtitle?.takeIf { it.isNotBlank() }?.let {
                 Text(
                     text = it,
-                    style = MaterialTheme.typography.bodyLarge.copy(fontSize = 15.sp),
+                    style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis

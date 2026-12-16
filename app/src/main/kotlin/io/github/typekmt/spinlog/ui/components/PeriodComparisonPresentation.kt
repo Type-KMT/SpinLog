@@ -26,11 +26,19 @@ internal fun MonthComparison.Reading.comparisonDetail(filter: AnalyticsFilter): 
     })
 }
 
-internal fun MonthComparison.Difference.comparisonLabel(): String {
+private val shortBound = DateTimeFormatter.ofPattern("M/d HH:mm", Locale.JAPAN)
+
+internal fun shortMonthBounds(reading: MonthComparison.Reading, filter: AnalyticsFilter): String {
+    val local = shortBound.withZone(filter.zoneId)
+    return "一部期間：${local.format(reading.start)} 〜 ${local.format(reading.endInclusive)}"
+}
+
+internal fun MonthComparison.Difference.comparisonLabel(precise: Boolean = true): String {
+    val duration = if (precise) ::exactDuration else ::listeningDurationLabel
     val time = when {
         durationMs == 0L -> "時間は同じ"
-        durationMs > 0L -> "${exactDuration(durationMs)}長い"
-        else -> "${exactDuration(-durationMs)}短い"
+        durationMs > 0L -> "${duration(durationMs)}長い"
+        else -> "${duration(-durationMs)}短い"
     }
     val count = if (plays == 0) "回数は同じ" else String.format(
         Locale.US, "%,d回%s", abs(plays), if (plays > 0) "多い" else "少ない"

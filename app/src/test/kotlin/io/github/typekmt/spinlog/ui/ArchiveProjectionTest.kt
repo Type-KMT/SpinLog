@@ -14,6 +14,8 @@ import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.Instant
+import java.time.LocalDate
+import java.time.YearMonth
 import java.time.ZoneId
 import java.time.ZoneOffset
 import kotlin.random.Random
@@ -75,6 +77,20 @@ class ArchiveProjectionTest {
         val fresh = ArchiveProjection(rows.map { it.copy(artistName = "Replacement") })
         assertEquals("Replacement", fresh.dashboard(utc, all, true).topArtists.single().title)
         assertTrue(ArchiveProjection(emptyList()).isEmpty)
+    }
+
+    @Test fun dateSelectionCountsInteriorObservedDayEvenIfItIsNotAMonthEndpoint() {
+        val dates = listOf("2025-01-01T00:00:00Z", "2025-01-15T00:00:00Z", "2025-01-31T00:00:00Z")
+        val records = dates.mapIndexed { i, at ->
+            row(i).copy(playedAtEpochMs = Instant.parse(at).toEpochMilli(), msPlayed = 0)
+        }
+        val archive = ArchiveProjection(records)
+        val day = LocalDate.of(2025, 1, 15)
+        val report = archive.dashboard(utc, PeriodSelection.CustomRange(day, day), true)
+        assertEquals(0, report.summary.totalPlays)
+        assertEquals(setOf(YearMonth.of(2025, 1)), archive.observedMonths(report.effectiveFilter))
+        val gap = archive.dashboard(utc, PeriodSelection.CustomRange(day.minusDays(1), day.minusDays(1)), true)
+        assertTrue(archive.observedMonths(gap.effectiveFilter).isEmpty())
     }
 
     @Test fun timestampTiesCrossingPageBoundaryAreSortedByHashBeforeTruncation() {

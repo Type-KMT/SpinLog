@@ -6,7 +6,9 @@ import io.github.typekmt.spinlog.core.model.NormalizedPlaybackRecord
 import io.github.typekmt.spinlog.core.model.RankingSortMetric
 import io.github.typekmt.spinlog.core.parser.ZipIntegrityObserverInputStream
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CopyableThrowable
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -41,7 +43,10 @@ internal data class BackupMetadata(
     val imports: List<BackupImport>, val filters: BackupFilters, val aliases: List<AliasEntry>
 )
 
-internal class BackupRejected : IllegalArgumentException("Invalid SpinLog backup")
+@OptIn(ExperimentalCoroutinesApi::class)
+internal class BackupRejected : IllegalArgumentException("Invalid SpinLog backup"), CopyableThrowable<BackupRejected> {
+    override fun createCopy(): BackupRejected? = null
+}
 
 /** Local unencrypted codec. It does not restore, overwrite, discover, or share application data. */
 internal object SpinLogBackup {

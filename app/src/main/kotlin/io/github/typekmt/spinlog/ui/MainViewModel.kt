@@ -11,6 +11,9 @@ import androidx.lifecycle.viewModelScope
 import io.github.typekmt.spinlog.core.alias.AliasBook
 import io.github.typekmt.spinlog.core.alias.AliasDisplay
 import io.github.typekmt.spinlog.core.analytics.CalendarRangeCompare
+import io.github.typekmt.spinlog.core.analytics.ListeningEraCompare
+import io.github.typekmt.spinlog.core.analytics.ListeningMoment
+import io.github.typekmt.spinlog.core.analytics.ListeningMomentResult
 import io.github.typekmt.spinlog.core.analytics.ListeningStories
 import io.github.typekmt.spinlog.core.analytics.ListeningSessions
 import io.github.typekmt.spinlog.core.analytics.SpinLogAnalytics
@@ -222,6 +225,22 @@ class MainViewModel internal constructor(
         }
     }.flowOn(Dispatchers.Default)
 
+    internal fun listeningEraComparison(
+        request: CalendarRangeCompare.Request,
+        filter: AnalyticsFilter
+    ): Flow<ListeningEraCompare.Outcome> = archiveRows.map { rows ->
+        val ctx = currentCoroutineContext()
+        ListeningEraCompare.measure(rows, filter, request) { ctx.ensureActive() }
+    }.flowOn(Dispatchers.Default)
+
+    internal fun listeningMoment(
+        epochMs: Long,
+        recordHash: String,
+        zone: ZoneId
+    ): Flow<ListeningMomentResult> = archiveRows.map { rows ->
+        ListeningMoment.find(rows, epochMs, recordHash, zone)
+    }.flowOn(Dispatchers.Default)
+
     // This object belongs to one archive emission and a single sequential analytics collector.
     private class ArchiveWork(val rows: List<NormalizedPlaybackRecord>) {
         val projection = ArchiveProjection(rows)
@@ -318,7 +337,7 @@ class MainViewModel internal constructor(
                 deepDiveTarget = activeTarget,
                 deepDiveReport = deepDiveReport,
                 insights = insights,
-                archiveMonths = archive.observedMonths(deepDiveReport?.effectiveFilter ?: report.effectiveFilter),
+                archiveMonths = archive.observedMonths(deepDiveReport?.effectiveFilter ?: report.effectiveFilter) { ctx.ensureActive() },
                 aliasPresentation = presentation
             )
         }

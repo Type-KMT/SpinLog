@@ -65,7 +65,14 @@ fun TrendBarChartCard(
                 val current = periods.find { it.fullLabel == selectedLabel } ?: periods.last()
                 val largest = remember(periods, metric) { periods.maxOf { it.value(metric) } }
                 Text(current.fullLabel, style = type.labelLarge, color = colors.onSurfaceVariant)
-                Text(current.valueLabel, style = type.titleLarge, color = colors.primary)
+                Text(current.compactValueLabel, style = type.titleLarge, color = colors.primary)
+                var exact by rememberSaveable(current.fullLabel, current.totalMsPlayed) { mutableStateOf(false) }
+                if (current.valueLabel != current.compactValueLabel) {
+                    TextButton(onClick = { exact = !exact }, contentPadding = PaddingValues(horizontal = 4.dp)) {
+                        Text(if (exact) "正確な値を閉じる" else "正確な値を見る")
+                    }
+                    if (exact) Text(current.valueLabel, style = type.bodyMedium)
+                }
                 val window = if (periods.size < entries.size) "末尾12暦月・" else ""
                 Text(window + if (byTime) "棒の高さ：再生時間" else "棒の高さ：再生回数", style = type.bodySmall)
                 // Newest starts in view, on the right. A new scope resets selection and scroll.
@@ -76,7 +83,7 @@ fun TrendBarChartCard(
                     items(periods.size, key = { periods[periods.lastIndex - it].fullLabel }) { offset ->
                         val index = periods.lastIndex - offset
                         val entry = periods[index]
-                        val spokenLabel = remember(entry) { "${entry.fullLabel}、${entry.valueLabel}" }
+                        val spokenLabel = remember(entry) { "${entry.fullLabel}、${entry.compactValueLabel}" }
                         val chosen = current == entry
                         val value = entry.value(metric)
                         val label = entry.month?.let {

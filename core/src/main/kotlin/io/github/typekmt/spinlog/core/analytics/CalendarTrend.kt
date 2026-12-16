@@ -47,8 +47,8 @@ object CalendarTrend {
         val end = filter.endEpochMs?.takeUnless { it == Long.MAX_VALUE } ?: archiveEnd ?: return emptyList()
         if (start > end) return emptyList()
         // Existing filter is closed. Exact midnight belongs to the new month.
-        val first = month(start, filter.zoneId)
-        val last = month(end, filter.zoneId)
+        val first = filter.calendarRange?.first?.let(YearMonth::from) ?: month(start, filter.zoneId)
+        val last = filter.calendarRange?.last?.let(YearMonth::from) ?: month(end, filter.zoneId)
         val byMonth = buckets.associateBy { YearMonth.of(it.year, it.month) }
         val tail = maxOf(first, last.minusMonths(11))
         val compact = !latestOnly && ChronoUnit.MONTHS.between(first, last) > 1200

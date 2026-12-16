@@ -24,6 +24,9 @@ data class TrendBarEntry(
         else -> String.format(Locale.US, "%s / %,d回", exactDuration(totalMsPlayed), playCount)
     }
 
+    val compactValueLabel: String get() = if (unknown || playCount == 0) valueLabel
+    else String.format(Locale.US, "%s / %,d回", listeningDurationLabel(totalMsPlayed), playCount)
+
     fun value(metric: RankingSortMetric) =
         if (metric == RankingSortMetric.BY_TIME) totalMsPlayed else playCount.toLong()
 }

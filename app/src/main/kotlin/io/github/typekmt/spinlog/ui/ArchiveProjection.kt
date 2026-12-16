@@ -12,6 +12,7 @@ import io.github.typekmt.spinlog.core.model.NormalizedPlaybackRecord
 import io.github.typekmt.spinlog.core.model.PeriodSelection
 import io.github.typekmt.spinlog.core.model.TimelinePage
 import io.github.typekmt.spinlog.core.model.TimelineQuery
+import java.time.Instant
 import java.time.YearMonth
 import java.time.ZoneId
 
@@ -45,11 +46,12 @@ internal class ArchiveProjection(private val records: List<NormalizedPlaybackRec
     private val timelineSearch by lazy(LazyThreadSafetyMode.NONE) { TimelineSearchSession(records) }
     private var timelineNames: ((NormalizedPlaybackRecord) -> List<String>)? = null
     private val details = Latest<DetailKey, DeepDiveReport>()
+    private val exactMonths = Latest<Pair<ZoneId, PeriodSelection.CustomRange>, Set<YearMonth>>()
     private val months = Latest<ZoneId, Map<YearMonth, LongRange>>()
 
     fun dashboard(filter: AnalyticsFilter, period: PeriodSelection, sortByTime: Boolean): DashboardReport =
         dashboards.get(Scope(filter, period) to sortByTime) {
-            SpinLogAnalytics.computeDashboard(records, filter, period, sortByTime, rankingLimit = 50)
+            SpinLogAnalytics.computeDashboard(records, filter, period, sortByTime, rankingLimit = 200)
         }
 
     fun insights(filter: AnalyticsFilter, period: PeriodSelection): ListeningInsightsReport =
@@ -80,7 +82,21 @@ internal class ArchiveProjection(private val records: List<NormalizedPlaybackRec
         )
     }
 
-    fun observedMonths(filter: AnalyticsFilter): Set<YearMonth> {
+    fun observedMonths(filter: AnalyticsFilter, checkCancellation: () -> Unit = {}): Set<YearMonth> {
+        filter.calendarRange?.let { range ->
+            return exactMonths.get(filter.zoneId to range) {
+                buildSet {
+                    records.forEachIndexed { index, row ->
+                        if (index and 4095 == 0) checkCancellation()
+                        val ts = row.playedAtEpochMs
+                        if (filter.startEpochMs?.let { ts < it } == true ||
+                            filter.endEpochMs?.let { ts > it } == true) return@forEachIndexed
+                        val day = Instant.ofEpochMilli(ts).atZone(filter.zoneId).toLocalDate()
+                        if (day >= range.first && day <= range.last) add(YearMonth.from(day))
+                    }
+                }
+            }
+        }
         val index = months.get(filter.zoneId) { CalendarTrend.index(records, filter.zoneId) }
         return CalendarTrend.inScope(index, filter)
     }

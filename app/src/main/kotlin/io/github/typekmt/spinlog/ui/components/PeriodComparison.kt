@@ -12,6 +12,10 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -55,13 +59,14 @@ internal fun PeriodComparison(
         return
     }
 
+    var showDetails by rememberSaveable(baseline.fullLabel, current.fullLabel) { mutableStateOf(false) }
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.large,
         color = colors.surfaceContainerHigh
     ) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            SideReading("A面", baseline, a, filter)
+            SideReading("A面", baseline, a, filter, showDetails)
             Column(
                 Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                 verticalArrangement = Arrangement.spacedBy(4.dp)
@@ -69,16 +74,23 @@ internal fun PeriodComparison(
                 if (current.month == baseline.month) {
                     Text("グラフで別の月を選んでB面にします。", style = type.bodyMedium)
                 } else {
-                    SideReading("B面", current, b, filter)
+                    SideReading("B面", current, b, filter, showDetails)
                     val delta = MonthComparison.difference(a, b)
                     Text(
-                        delta?.comparisonLabel() ?: "観測範囲が不明な月は比較できません。",
+                        delta?.comparisonLabel(precise = showDetails) ?: "観測範囲が不明な月は比較できません。",
                         style = type.titleMedium, color = colors.primary
                     )
                 }
             }
             Text(
-                "選択条件の取込履歴のみ（${filter.zoneId.id}・両端を含む）。日数の補正なし。平均はミリ秒未満切り捨て。",
+                "取込履歴の合計を比較。日数の補正なし。",
+                style = type.bodySmall, color = colors.onSurfaceVariant
+            )
+            TextButton(onClick = { showDetails = !showDetails }, modifier = Modifier.heightIn(min = 48.dp)) {
+                Text(if (showDetails) "条件と正確な値を閉じる" else "条件と正確な値を見る")
+            }
+            if (showDetails) Text(
+                "${filter.zoneId.id}・両端を含む。1回平均はミリ秒未満切り捨て。",
                 style = type.bodySmall, color = colors.onSurfaceVariant
             )
             TextButton(onClick = { anchor.value = null }, modifier = Modifier.heightIn(min = 48.dp)) {
@@ -93,12 +105,18 @@ private fun SideReading(
     side: String,
     entry: TrendBarEntry,
     reading: MonthComparison.Reading?,
-    filter: AnalyticsFilter
+    filter: AnalyticsFilter,
+    showDetails: Boolean
 ) {
     Column(Modifier.semantics(mergeDescendants = true) {}) {
         Text("$side　${entry.fullLabel}", style = MaterialTheme.typography.labelLarge)
-        Text(entry.valueLabel, style = MaterialTheme.typography.titleMedium)
+        Text(if (showDetails) entry.valueLabel else entry.compactValueLabel, style = MaterialTheme.typography.titleMedium)
         reading?.let {
+            if (!showDetails && it.clipped) Text(
+                shortMonthBounds(it, filter), style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            if (!showDetails) return@let
             Text(
                 it.comparisonDetail(filter), style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant

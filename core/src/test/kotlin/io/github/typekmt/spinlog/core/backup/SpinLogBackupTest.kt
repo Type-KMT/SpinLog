@@ -255,6 +255,34 @@ class SpinLogBackupTest {
         }
         assertEquals(old, live)
     }
+
+    @Test fun coroutineBoundaryKeepsRejectedExceptionCauseFreeAndPreservesCancellation() = runBlocking {
+        val secretDetail = "secret-path/private-history-token"
+        val failingInput = object : java.io.InputStream() {
+            override fun read(): Int = throw IOException(secretDetail)
+        }
+        try {
+            SpinLogBackup.openVerified(parent, failingInput).close()
+            fail("Expected BackupRejected")
+        } catch (e: BackupRejected) {
+            assertEquals("Invalid SpinLog backup", e.message)
+            assertNull(e.cause)
+            assertTrue(e.suppressed.isEmpty())
+            assertFalse(e.stackTraceToString().contains(secretDetail))
+        }
+        assertClean()
+
+        val cancellingInput = object : java.io.InputStream() {
+            override fun read(): Int = throw CancellationException("caller cancelled")
+        }
+        try {
+            SpinLogBackup.openVerified(parent, cancellingInput).close()
+            fail("Cancellation lost")
+        } catch (_: CancellationException) {
+            // Expected: cancellation must propagate instead of becoming BackupRejected.
+        }
+        assertClean()
+    }
 }
 
 internal fun syntheticMetadata(rows: Int) = BackupMetadata(
