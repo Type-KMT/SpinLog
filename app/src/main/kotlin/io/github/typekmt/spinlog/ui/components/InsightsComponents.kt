@@ -257,7 +257,7 @@ fun WeekdayHourHeatmapCard(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             InsightScope(insights)
-            Text("左から0時〜23時。高さと濃さは再生時間を示します。曜日を押すと内訳が開きます。",
+            Text("0時〜23時の順。高さと濃さは再生時間を示します。曜日を押すと内訳が開きます。",
                 style = MaterialTheme.typography.bodyMedium)
             var expanded by rememberSaveable(insights.periodSelection, insights.effectiveFilter) { mutableStateOf(0) }
             Row(Modifier.fillMaxWidth().padding(start = 34.dp)) {
