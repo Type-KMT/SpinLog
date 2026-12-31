@@ -75,7 +75,7 @@ internal class ZipIntegrityObserverInputStream(
         return out
     }
 
-    fun verifyCentralDirectoryAndEocd(localEntryCount: Int) {
+    fun verifyCentralDirectoryAndEocd(localEntryCount: Int, maxDirectoryBytes: Long = Long.MAX_VALUE) {
         if (totalBytesRead < MIN_EOCD_SIZE) {
             throw ImportException(ImportErrorCode.CORRUPTED_ZIP)
         }
@@ -128,7 +128,7 @@ internal class ZipIntegrityObserverInputStream(
         if (entriesOnDisk != totalEntries || totalEntries != localEntryCount) {
             throw ImportException(ImportErrorCode.CORRUPTED_ZIP)
         }
-        if (localEntryCount > 0 && cdSize <= 0L) {
+        if (localEntryCount > 0 && (cdSize <= 0L || cdSize > maxDirectoryBytes)) {
             throw ImportException(ImportErrorCode.CORRUPTED_ZIP)
         }
         if (cdOffset + cdSize != eocdOffset) {

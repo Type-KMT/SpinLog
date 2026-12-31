@@ -1,13 +1,11 @@
 package io.github.typekmt.spinlog.ui.components
 
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -20,13 +18,17 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import io.github.typekmt.spinlog.core.model.DeepDiveTarget
 import io.github.typekmt.spinlog.core.model.ListeningInsightsReport
@@ -36,6 +38,33 @@ import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
+
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+
+@Composable
+private fun HourReadingRow(hour: Int, count: Int, ms: Long) {
+    Text(hourReading(hour, count, ms), Modifier.fillMaxWidth().padding(vertical = 4.dp),
+        style = MaterialTheme.typography.bodyMedium)
+}
+
+@Composable
+private fun InsightScope(insights: ListeningInsightsReport) {
+    Text(
+        text = "${periodSelectionLabel(insights.periodSelection)} ・ ${insights.effectiveFilter.zoneId.id}。" +
+            "選択条件に合う履歴を記録時刻で集計。日付や時刻をまたいでも分割しません。",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
+}
 
 private val REDISCOVERY_DATE_FORMATTER: DateTimeFormatter =
     DateTimeFormatter.ofPattern("yyyy/MM/dd", Locale.US)
@@ -60,7 +89,7 @@ fun ListeningClockCard(
         modifier = modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.extraLarge,
         colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
         )
     ) {
         Column(
@@ -72,32 +101,17 @@ fun ListeningClockCard(
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold
             )
-            val peakCaption = when {
-                insights.peakHour == null -> "対象期間の再生データがありません"
-                rawMaxMs <= 0L -> String.format(
-                    Locale.US,
-                    "ピーク時間帯: %02d:00–%02d:59（再生時間0分のため再生回数基準）",
-                    insights.peakHour,
-                    insights.peakHour
-                )
-                else -> String.format(
-                    Locale.US,
-                    "ピーク時間帯: %02d:00–%02d:59（再生時間基準）",
-                    insights.peakHour,
-                    insights.peakHour
-                )
-            }
-            Text(
-                text = peakCaption,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Text(
-                text = "※ 各再生履歴の記録時刻が属する時間帯へ再生時間を割り当てて集計しています（実時間帯への分割集計ではありません）。",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
 
+            val peak = insights.hourlyBuckets.firstOrNull { it.hour == insights.peakHour }
+            if (peak == null) {
+                Text("対象期間の再生データがありません")
+                return@Column
+            }
+            Text(hourReading(peak.hour, peak.playCount, peak.totalMsPlayed),
+                style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.primary)
+            Text(if (rawMaxMs == 0L) "再生時間がすべて0秒のため、ピークは回数で判定。"
+                else "再生時間のピーク。棒の長さは各時間帯の合計です。")
+            InsightScope(insights)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -120,11 +134,8 @@ fun ListeningClockCard(
                     insights.hourlyBuckets.forEach { bucket ->
                         // 0:00 at 12 o'clock (-90 deg), clockwise 15 deg per hour
                         val angleRad = ((bucket.hour * 15.0) - 90.0) * (PI / 180.0)
-                        val ratio = if (bucket.totalMsPlayed <= 0L) {
-                            0f
-                        } else {
-                            (bucket.totalMsPlayed.toFloat() / maxMs.toFloat()).coerceIn(0.08f, 1f)
-                        }
+                        if (bucket.totalMsPlayed <= 0L) return@forEach
+                        val ratio = bucket.totalMsPlayed.toFloat() / maxMs
                         val start = Offset(
                             x = center.x + (innerRadius * cos(angleRad)).toFloat(),
                             y = center.y + (innerRadius * sin(angleRad)).toFloat()
@@ -134,23 +145,14 @@ fun ListeningClockCard(
                             y = center.y + ((innerRadius + maxBarLen * ratio) * sin(angleRad)).toFloat()
                         )
                         drawLine(
-                            color = when {
-                                bucket.totalMsPlayed <= 0L -> trackColor
-                                bucket.hour == insights.peakHour -> peakColor
-                                else -> barColor
-                            },
+                            color = if (bucket.hour == insights.peakHour) peakColor else barColor,
                             start = start,
                             end = end,
                             strokeWidth = 6.dp.toPx(),
-                            cap = StrokeCap.Round
+                            cap = StrokeCap.Butt
                         )
                     }
                 }
-                Text(
-                    text = insights.peakHour?.let { String.format(Locale.US, "%02d時", it) } ?: "--",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
-                )
             }
 
             Row(
@@ -159,15 +161,15 @@ fun ListeningClockCard(
             ) {
                 Text(
                     text = "0時（上） / 6時（右） / 12時（下） / 18時（左）",
-                    style = MaterialTheme.typography.labelSmall,
+                    style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
+            if (rawMaxMs > 0L) {
+                Text("対象の総再生時間に占める割合", style = MaterialTheme.typography.labelLarge)
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 insights.morningShare?.let { share ->
                     Surface(
                         shape = RoundedCornerShape(50),
@@ -176,7 +178,7 @@ fun ListeningClockCard(
                         Text(
                             text = String.format(Locale.US, "朝 (5–11時): %.1f%%", share * 100.0),
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                            style = MaterialTheme.typography.labelSmall,
+                            style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSecondaryContainer
                         )
                     }
@@ -189,11 +191,19 @@ fun ListeningClockCard(
                         Text(
                             text = String.format(Locale.US, "深夜 (22–4時): %.1f%%", share * 100.0),
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                            style = MaterialTheme.typography.labelSmall,
+                            style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onTertiaryContainer
                         )
                     }
                 }
+            }
+
+            var open by rememberSaveable(insights.periodSelection, insights.effectiveFilter) { mutableStateOf(false) }
+            TextButton(onClick = { open = !open }) {
+                Text(if (open) "時間別の内訳を閉じる" else "24時間の内訳を見る")
+            }
+            if (open) {
+                insights.hourlyBuckets.forEach { HourReadingRow(it.hour, it.playCount, it.totalMsPlayed) }
             }
         }
     }
@@ -211,13 +221,16 @@ fun WeekdayHourHeatmapCard(
     val maxCellMs = rawMaxCellMs.coerceAtLeast(1L)
     val baseColor = MaterialTheme.colorScheme.primary
     val emptyColor = MaterialTheme.colorScheme.surfaceVariant
-    val cellLookup = insights.weekdayHourMatrix.associateBy { it.dayOfWeekIso to it.hour }
+    val cells = remember(insights.weekdayHourMatrix) {
+        val byTime = insights.weekdayHourMatrix.associateBy { it.dayOfWeekIso to it.hour }
+        List(7) { day -> List(24) { hour -> byTime[day + 1 to hour] } }
+    }
 
     Card(
         modifier = modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.extraLarge,
         colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
         )
     ) {
         Column(
@@ -232,7 +245,7 @@ fun WeekdayHourHeatmapCard(
             val peakDayLabel = insights.peakWeekdayIso?.let { iso ->
                 WEEKDAY_SHORT_JA.getOrNull(iso - 1)?.let { day ->
                     if (rawMaxCellMs <= 0L) {
-                        "最多曜日: ${day}曜日（再生時間0分のため再生回数基準）"
+                        "最多曜日: ${day}曜日（全件の再生時間が0秒のため再生回数基準）"
                     } else {
                         "最多曜日: ${day}曜日（再生時間基準）"
                     }
@@ -243,58 +256,60 @@ fun WeekdayHourHeatmapCard(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            Text(
-                text = "※ 各再生履歴の記録時刻が属する曜日・時間帯へ再生時間を割り当てて集計しています（実時間帯への分割集計ではありません）。",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-
-            // Hour tick labels
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 24.dp),
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                listOf("0時", "6時", "12時", "18時", "23時").forEach { tick ->
-                    Text(
-                        text = tick,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+            InsightScope(insights)
+            Text("0時〜23時の順。高さと濃さは再生時間を示します。曜日を押すと内訳が開きます。",
+                style = MaterialTheme.typography.bodyMedium)
+            var expanded by rememberSaveable(insights.periodSelection, insights.effectiveFilter) { mutableStateOf(0) }
+            Row(Modifier.fillMaxWidth().padding(start = 34.dp)) {
+                listOf("0時", "6時", "12時", "18時").forEach {
+                    Text(it, Modifier.weight(1f), style = MaterialTheme.typography.labelMedium)
                 }
             }
-
-            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                for (dayIso in 1..7) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(2.dp)
-                    ) {
-                        Text(
-                            text = WEEKDAY_SHORT_JA[dayIso - 1],
-                            modifier = Modifier.width(20.dp),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        for (hour in 0..23) {
-                            val ms = cellLookup[dayIso to hour]?.totalMsPlayed ?: 0L
-                            val color = if (ms <= 0L) {
-                                emptyColor
-                            } else {
-                                val alpha = (0.20f + 0.80f * (ms.toFloat() / maxCellMs.toFloat()))
-                                    .coerceIn(0.20f, 1f)
-                                baseColor.copy(alpha = alpha)
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(14.dp)
-                                    .clip(RoundedCornerShape(3.dp))
-                                    .background(color)
+            for (day in 1..7) {
+                val open = expanded == day
+                Row(
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                        .semantics { stateDescription = if (open) "展開中" else "折りたたみ" }
+                        .clickable(role = Role.Button, onClickLabel = if (open) "内訳を閉じる" else "内訳を見る") {
+                            expanded = if (open) 0 else day
+                        },
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(WEEKDAY_SHORT_JA[day - 1], Modifier.width(34.dp),
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = if (open) FontWeight.Bold else FontWeight.Normal)
+                    // One draw node per day instead of 24 clipped layouts plus 24 fills.
+                    // The day button and the exact text readout stay outside the Canvas.
+                    val hours = cells[day - 1]
+                    Canvas(Modifier.weight(1f).height(30.dp)) {
+                        val slot = size.width / 24f
+                        val inset = minOf(1.dp.toPx(), slot / 4f)
+                        val column = Size(slot - 2 * inset, size.height)
+                        val radius = CornerRadius(minOf(3.dp.toPx(), column.width / 2f))
+                        for (hour in hours.indices) {
+                            val position = if (layoutDirection == LayoutDirection.Rtl) 23 - hour else hour
+                            val origin = Offset(slot * position + inset, 0f)
+                            val ms = hours[hour]?.totalMsPlayed ?: 0L
+                            drawRoundRect(
+                                color = if (ms > 0L) baseColor.copy(alpha = 0.18f) else emptyColor,
+                                topLeft = origin, size = column, cornerRadius = radius
                             )
+                            if (ms > 0L) {
+                                val ratio = (ms.toFloat() / maxCellMs).coerceIn(0f, 1f)
+                                clipRect(top = size.height * (1f - ratio)) {
+                                    drawRoundRect(
+                                        color = baseColor.copy(alpha = 0.4f + 0.6f * ratio),
+                                        topLeft = origin, size = column, cornerRadius = radius
+                                    )
+                                }
+                            }
                         }
+                    }
+                }
+                if (open) {
+                    Text("${WEEKDAY_SHORT_JA[day - 1]}曜日の内訳", Modifier.semantics { heading() })
+                    for (hour in 0..23) {
+                        cells[day - 1][hour]?.let { HourReadingRow(hour, it.playCount, it.totalMsPlayed) }
                     }
                 }
             }
@@ -310,7 +325,9 @@ fun WeekdayHourHeatmapCard(
 fun RediscoveryCard(
     insights: ListeningInsightsReport,
     onOpenDeepDive: (DeepDiveTarget) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    displayNames: (DeepDiveTarget.Track) -> Pair<String, String?> =
+        { it.displayTitle to it.displaySubtitle }
 ) {
     val durationLabel = if (insights.effectiveFilter.minMsPlayed > 0L) {
         "${insights.effectiveFilter.minMsPlayed / 1000L}秒以上"
@@ -321,7 +338,7 @@ fun RediscoveryCard(
         modifier = modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.extraLarge,
         colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
         )
     ) {
         Column(
@@ -334,7 +351,7 @@ fun RediscoveryCard(
                 fontWeight = FontWeight.Bold
             )
             Text(
-                text = "全期間対象（選択中の期間に関わらずアーカイブ全期間で算出）：アーカイブ最新日時基準で ${insights.rediscoveryGapDays} 日以上再生していない、よく聴いた楽曲です。候補選定には現在のフィルタ（$durationLabel・対象メディア）を適用し、最終再生日時は短時間再生を含む対象メディア全履歴から算出します。タップ時は全期間の詳細を表示し、戻ると元の期間選択を維持します。",
+                text = "全期間 ・ アーカイブ最新記録から${insights.rediscoveryGapDays}日以上、再生記録のない曲。全期間で$durationLabel・対象メディアの条件に3回以上合う曲の、合計再生時間順で上位6件まで表示。最終記録には短時間の再生も含みます。曲を押すと全期間の詳細が開き、戻ると元の期間に戻ります。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -347,6 +364,8 @@ fun RediscoveryCard(
                 )
             } else {
                 insights.rediscoveryTracks.take(6).forEach { item ->
+                    val target = DeepDiveTarget.Track(item.key, item.title, item.subtitle)
+                    val (title, subtitle) = displayNames(target)
                     val lastDate = Instant.ofEpochMilli(item.lastPlayedEpochMs)
                         .atZone(insights.effectiveFilter.zoneId)
                         .format(REDISCOVERY_DATE_FORMATTER)
@@ -355,42 +374,16 @@ fun RediscoveryCard(
                             .fillMaxWidth()
                             .clip(MaterialTheme.shapes.medium)
                             .clickable {
-                                onOpenDeepDive(
-                                    DeepDiveTarget.Track(
-                                        itemKey = item.key,
-                                        displayTitle = item.title,
-                                        displaySubtitle = item.subtitle
-                                    )
-                                )
+                                onOpenDeepDive(target)
                             },
                         color = MaterialTheme.colorScheme.surfaceContainer
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = item.title,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = "${item.subtitle.orEmpty()} ・ 最終再生 $lastDate（${item.daysSinceLastPlay}日前）",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "${formatHours(item.totalMsPlayed)} / ${item.playCount}回",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.primary
-                            )
+                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(title, style = MaterialTheme.typography.titleMedium)
+                            subtitle?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+                            Text("最終記録 $lastDate ・ 最新記録まで${item.daysSinceLastPlay}日")
+                            Text("${listeningDurationLabel(item.totalMsPlayed)} ・ ${item.playCount}回",
+                                color = MaterialTheme.colorScheme.primary)
                         }
                     }
                 }
@@ -406,7 +399,9 @@ fun RediscoveryCard(
 fun LowSkipFavoritesCard(
     insights: ListeningInsightsReport,
     onOpenDeepDive: (DeepDiveTarget) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    displayNames: (DeepDiveTarget.Track) -> Pair<String, String?> =
+        { it.displayTitle to it.displaySubtitle }
 ) {
     val detailFilterNote = if (insights.effectiveFilter.minMsPlayed > 0L) {
         "（詳細画面では現在設定中の ${insights.effectiveFilter.minMsPlayed / 1000L} 秒以上フィルタが適用されるため、件数やスキップ率が異なる場合があります）"
@@ -417,7 +412,7 @@ fun LowSkipFavoritesCard(
         modifier = modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.extraLarge,
         colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
         )
     ) {
         Column(
@@ -430,7 +425,7 @@ fun LowSkipFavoritesCard(
                 fontWeight = FontWeight.Bold
             )
             Text(
-                text = "選択中の期間・対象メディアから、短時間スキップを正しく計上するため最小再生時間フィルタを除外し、スキップ判定が記録されている再生（null除外）が ${insights.minPlaysForLowSkip} 件以上の楽曲をスキップ率が低い順に表示します。$detailFilterNote",
+                text = "選択期間・対象メディア内のスキップ率が低い順。短時間の再生も含め、スキップ有無が分かる記録が${insights.minPlaysForLowSkip}件以上の曲を対象にしています。$detailFilterNote",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -443,55 +438,23 @@ fun LowSkipFavoritesCard(
                 )
             } else {
                 insights.lowSkipFavorites.take(6).forEach { item ->
+                    val target = DeepDiveTarget.Track(item.key, item.title, item.subtitle)
+                    val (title, subtitle) = displayNames(target)
                     val rateText = String.format(Locale.US, "%.1f%%", item.skipRate * 100.0)
                     Surface(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(MaterialTheme.shapes.medium)
                             .clickable {
-                                onOpenDeepDive(
-                                    DeepDiveTarget.Track(
-                                        itemKey = item.key,
-                                        displayTitle = item.title,
-                                        displaySubtitle = item.subtitle
-                                    )
-                                )
+                                onOpenDeepDive(target)
                             },
                         color = MaterialTheme.colorScheme.surfaceContainer
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = item.title,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = "${item.subtitle.orEmpty()} ・ スキップ ${item.skipCount}/${item.knownSkipCount}回",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Surface(
-                                shape = RoundedCornerShape(50),
-                                color = MaterialTheme.colorScheme.primaryContainer
-                            ) {
-                                Text(
-                                    text = "Skip $rateText",
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
+                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(title, style = MaterialTheme.typography.titleMedium)
+                            subtitle?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+                            Text("スキップ $rateText ・ ${item.skipCount}回 / 判定あり${item.knownSkipCount}回",
+                                color = MaterialTheme.colorScheme.primary)
                         }
                     }
                 }

@@ -1,6 +1,7 @@
 package io.github.typekmt.spinlog.core.model
 
 import java.time.ZoneId
+import java.time.LocalDate
 import java.util.Locale
 
 enum class MediaType {
@@ -129,8 +130,11 @@ data class AnalyticsFilter(
     val includeAudiobooks: Boolean = false,
     val startEpochMs: Long? = null,
     val endEpochMs: Long? = null,
-    val zoneId: ZoneId = ZoneId.systemDefault()
+    val zoneId: ZoneId = ZoneId.systemDefault(),
+    val calendarRange: PeriodSelection.CustomRange? = null
 ) {
+    fun withoutPeriod(): AnalyticsFilter = copy(startEpochMs = null, endEpochMs = null, calendarRange = null)
+
     companion object {
         const val DEFAULT_MIN_MS_PLAYED: Long = 30_000L
     }
@@ -142,6 +146,11 @@ sealed interface PeriodSelection {
     data object Last90Days : PeriodSelection
     data object Last365Days : PeriodSelection
     data class SpecificYear(val year: Int) : PeriodSelection
+    data class CustomRange(val first: LocalDate, val last: LocalDate) : PeriodSelection {
+        init {
+            require(first.year in 1..9999 && last.year in 1..9999 && first <= last)
+        }
+    }
 }
 
 enum class RankingCategory {

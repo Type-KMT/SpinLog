@@ -28,6 +28,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -38,9 +39,9 @@ import io.github.typekmt.spinlog.core.model.DeepDiveTarget
 import io.github.typekmt.spinlog.core.model.DeviceFamily
 import io.github.typekmt.spinlog.core.model.PeriodSelection
 import io.github.typekmt.spinlog.core.model.SpotifyLinks
+import io.github.typekmt.spinlog.core.model.TimelineQuery
 import io.github.typekmt.spinlog.ui.MainUiState
 import java.time.Instant
-import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
@@ -60,49 +61,38 @@ fun TimelineTabContent(
     onToggleSortNewestFirst: (Boolean) -> Unit,
     onLoadMore: () -> Unit,
     onOpenDeepDive: (DeepDiveTarget) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    input: TimelineQuery = state.timelineQuery,
+    requestedLimit: Int? = state.timelinePage?.limit
 ) {
     val context = LocalContext.current
     val page = state.timelinePage
-    val query = state.timelineQuery
+    val query = input
     val scopeCaption = formatPeriodScopeCaption(
         periodSelection = state.periodSelection,
         effectiveFilter = state.filter,
         archiveEarliestEpochMs = state.archiveEarliestEpochMs,
         archiveLatestEpochMs = state.archiveLatestEpochMs
     )
-    val availableDevices = state.deviceBreakdown.map { it.deviceFamily }
+    // Keep the selected device removable even if a new period has no records on it.
+    val availableDevices = remember(state.deviceBreakdown, query.deviceFamily) {
+        (state.deviceBreakdown.map { it.deviceFamily } + listOfNotNull(query.deviceFamily)).distinct()
+    }
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        item {
-            PeriodSelectorStrip(
-                selected = state.periodSelection,
-                availableYears = state.availableYears,
-                onSelect = onSelectPeriod,
-                scopeCaption = scopeCaption
-            )
-        }
-
-        item {
-            FilterChipRow(
-                filter = state.filter,
-                onToggleMin30s = onToggle30s,
-                onTogglePodcasts = onTogglePodcasts,
-                onToggleVideoTracks = onToggleVideos
-            )
-        }
-
-        item {
+        item(key = "search", contentType = "search") {
             OutlinedTextField(
                 value = query.searchText,
                 onValueChange = onSearchChange,
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
-                label = { Text("曲名・アーティスト・アルバム・端末を検索") },
+                label = { Text("履歴を検索") },
+                shape = MaterialTheme.shapes.large,
+                supportingText = { Text("曲名・アーティスト・アルバム・端末。半角スペースですべての語を含む記録に絞り込みます。") },
                 leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
                 trailingIcon = {
                     if (query.searchText.isNotEmpty()) {
@@ -114,30 +104,48 @@ fun TimelineTabContent(
             )
         }
 
-        item {
+        item(key = "period", contentType = "period") {
+            PeriodSelectorStrip(
+                selected = state.periodSelection,
+                availableYears = state.availableYears,
+                onSelect = onSelectPeriod,
+                scopeCaption = scopeCaption
+            )
+        }
+
+        item(key = "filters", contentType = "filters") {
+            FilterChipRow(
+                filter = state.filter,
+                onToggleMin30s = onToggle30s,
+                onTogglePodcasts = onTogglePodcasts,
+                onToggleVideoTracks = onToggleVideos
+            )
+        }
+
+        item(key = "devices", contentType = "devices") {
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                item {
+                item(key = "sort") {
                     FilterChip(
                         selected = query.sortNewestFirst,
                         onClick = { onToggleSortNewestFirst(!query.sortNewestFirst) },
                         label = { Text(if (query.sortNewestFirst) "新しい順" else "古い順") }
                     )
                 }
-                item {
+                item(key = "skipped") {
                     FilterChip(
                         selected = query.onlySkipped,
                         onClick = { onToggleOnlySkipped(!query.onlySkipped) },
                         label = { Text("スキップのみ") }
                     )
                 }
-                item {
+                item(key = "all-devices") {
                     FilterChip(
                         selected = query.deviceFamily == null,
                         onClick = { onSelectDevice(null) },
                         label = { Text("全端末") }
                     )
                 }
-                items(availableDevices) { family ->
+                items(availableDevices, key = { it.name }) { family ->
                     FilterChip(
                         selected = query.deviceFamily == family,
                         onClick = {
@@ -149,7 +157,15 @@ fun TimelineTabContent(
             }
         }
 
-        item {
+        // The text field must never wait for a scan or be overwritten by older results.
+        if (input != state.timelineQuery || (requestedLimit != null && page != null && page.limit > requestedLimit)) {
+            item(key = "searching", contentType = "status") {
+                Text("検索中…", style = MaterialTheme.typography.bodyMedium)
+            }
+            return@LazyColumn
+        }
+
+        item(key = "counts", contentType = "counts") {
             val matchedCount = page?.totalMatchedCount ?: 0
             val shownCount = page?.items?.size ?: 0
             Text(
@@ -159,13 +175,26 @@ fun TimelineTabContent(
                     matchedCount,
                     shownCount
                 ),
-                style = MaterialTheme.typography.titleSmall,
+                style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold
             )
+            val device = query.deviceFamily?.let { deviceFamilyLabel(it) } ?: "全端末"
+            val sort = if (query.sortNewestFirst) "新しい順" else "古い順"
+            Text(
+                text = "$sort ・ $device" + (if (query.onlySkipped) " ・ スキップのみ" else "") +
+                    " ・ ${state.filter.zoneId.id}",
+                style = MaterialTheme.typography.bodySmall
+            )
+            if (query.onlySkipped || query.deviceFamily != null) {
+                androidx.compose.material3.TextButton(onClick = {
+                    if (query.onlySkipped) onToggleOnlySkipped(false)
+                    if (query.deviceFamily != null) onSelectDevice(null)
+                }) { Text("端末・スキップの絞り込みを解除") }
+            }
         }
 
         if (page == null || page.items.isEmpty()) {
-            item {
+            item(key = "empty", contentType = "empty") {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     colors = CardDefaults.cardColors(
@@ -181,12 +210,14 @@ fun TimelineTabContent(
                 }
             }
         } else {
-            items(page.items, key = { "tl-${it.recordHash}" }) { record ->
-                val playedAtText = TIMELINE_FORMATTER.format(
-                    Instant.ofEpochMilli(record.playedAtEpochMs).atZone(ZoneId.systemDefault())
-                )
+            items(page.items, key = { "tl-${it.recordHash}" }, contentType = { "play" }) { record ->
+                val playedAtText = remember(record.playedAtEpochMs, state.filter.zoneId) {
+                    TIMELINE_FORMATTER.format(Instant.ofEpochMilli(record.playedAtEpochMs).atZone(state.filter.zoneId))
+                }
                 val recordUri = record.spotifyTrackUri ?: record.spotifyEpisodeUri
-                val hasValidUri = SpotifyLinks.isValidSpotifyUri(recordUri)
+                val showExternalLink = remember(recordUri, state.privacySettings.offlineOnlyMode) {
+                    !state.privacySettings.offlineOnlyMode && SpotifyLinks.isValidSpotifyUri(recordUri)
+                }
 
                 Card(
                     modifier = Modifier
@@ -215,37 +246,37 @@ fun TimelineTabContent(
                             modifier = Modifier.weight(1f),
                             verticalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
+                            Text(playedAtText, style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary)
                             Text(
-                                text = record.displayTitle,
-                                style = MaterialTheme.typography.titleSmall,
+                                text = state.aliasPresentation.title(record),
+                                style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
+                                maxLines = 3,
                                 overflow = TextOverflow.Ellipsis
                             )
                             val creatorAndAlbum = buildString {
-                                append(record.displayCreator)
-                                record.albumName?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                                append(state.aliasPresentation.creator(record))
+                                state.aliasPresentation.album(record)?.trim()?.takeIf { it.isNotEmpty() }?.let {
                                     append(" ・ ")
                                     append(it)
                                 }
                             }
                             Text(
                                 text = creatorAndAlbum,
-                                style = MaterialTheme.typography.bodySmall,
+                                style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
+                                maxLines = 3,
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = "$playedAtText ・ ${formatHours(record.msPlayed)} ・ ${deviceFamilyLabel(record.deviceFamily)}" +
+                                text = "${listeningDurationLabel(record.msPlayed)} ・ ${deviceFamilyLabel(record.deviceFamily)}" +
                                     if (record.skipped == true) " ・ スキップ" else "",
-                                style = MaterialTheme.typography.labelSmall,
+                                style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
                             )
                         }
-                        if (hasValidUri && !state.privacySettings.offlineOnlyMode) {
+                        if (showExternalLink) {
                             IconButton(
                                 onClick = {
                                     openInSpotify(
@@ -254,7 +285,7 @@ fun TimelineTabContent(
                                         offlineOnlyMode = state.privacySettings.offlineOnlyMode
                                     )
                                 },
-                                modifier = Modifier.size(36.dp)
+                                modifier = Modifier.size(48.dp)
                             ) {
                                 Icon(
                                     imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
@@ -268,17 +299,21 @@ fun TimelineTabContent(
             }
 
             if (page.hasMore) {
-                item {
+                // A larger page for the same query extends this valid prefix. Keep it visible
+                // so that the list does not collapse and jump to the start while loading.
+                item(key = "load-more", contentType = "load-more") {
+                    val loading = requestedLimit != null && requestedLimit > page.limit
                     OutlinedButton(
+                        enabled = !loading,
                         onClick = onLoadMore,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("さらに100件表示")
+                        Text(if (loading) "読み込み中…" else "さらに100件表示")
                     }
                 }
             }
         }
 
-        item { Spacer(modifier = Modifier.height(16.dp)) }
+        item(key = "end", contentType = "end") { Spacer(modifier = Modifier.height(16.dp)) }
     }
 }

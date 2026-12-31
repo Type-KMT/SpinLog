@@ -12,6 +12,8 @@ import io.github.typekmt.spinlog.core.model.DeviceFamily
 import io.github.typekmt.spinlog.core.model.PeriodSelection
 import io.github.typekmt.spinlog.core.model.RankingSortMetric
 import io.github.typekmt.spinlog.ui.MainUiState
+import io.github.typekmt.spinlog.ui.components.customArchiveNote
+import io.github.typekmt.spinlog.ui.components.listeningDurationLabel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -44,7 +46,8 @@ data class WrappedCardData(
     val topDeviceText: String?,
     val topArtists: List<WrappedRankEntry>,
     val topTracks: List<WrappedRankEntry>,
-    val periodRangeText: String? = null
+    val periodRangeText: String? = null,
+    val aggregatesOnly: Boolean = false
 )
 
 internal class WrappedExportOpenException(
@@ -75,8 +78,9 @@ object WrappedImageRenderer {
     private val DATE_FORMATTER: DateTimeFormatter =
         DateTimeFormatter.ofPattern("yyyy/MM/dd", Locale.US)
 
-    fun buildCardData(state: MainUiState): WrappedCardData? {
+    fun buildCardData(state: MainUiState, aggregatesOnly: Boolean = false): WrappedCardData? {
         val summary = state.summary ?: return null
+        if (state.periodSelection is PeriodSelection.CustomRange && state.archiveMonths.isEmpty()) return null
         val zoneId = state.filter.zoneId
         val periodTitle = when (val p = state.periodSelection) {
             PeriodSelection.AllTime -> "全期間"
@@ -84,6 +88,7 @@ object WrappedImageRenderer {
             PeriodSelection.Last90Days -> "直近90日"
             PeriodSelection.Last365Days -> "直近365日"
             is PeriodSelection.SpecificYear -> "${p.year}年"
+            is PeriodSelection.CustomRange -> "指定期間"
         }
         val periodRangeText = when (val p = state.periodSelection) {
             PeriodSelection.Last30Days,
@@ -111,6 +116,12 @@ object WrappedImageRenderer {
                 }
             }
             is PeriodSelection.SpecificYear -> "${p.year}/01/01–${p.year}/12/31"
+            is PeriodSelection.CustomRange -> buildString {
+                append("${p.first.format(DATE_FORMATTER)}–${p.last.format(DATE_FORMATTER)}")
+                customArchiveNote(p, zoneId, state.archiveEarliestEpochMs, state.archiveLatestEpochMs)?.let {
+                    append(" ・ "); append(it)
+                }
+            }
         }
 
         val sortLabel = when (state.rankingSortMetric) {
@@ -121,7 +132,7 @@ object WrappedImageRenderer {
             if (state.filter.minMsPlayed > 0L) add("${state.filter.minMsPlayed / 1000L}秒以上") else add("全再生")
             if (state.filter.includePodcasts) add("ポッドキャスト含む")
             if (!state.filter.includeVideoTracks) add("動画除く")
-            add(sortLabel)
+            if (!aggregatesOnly) add(sortLabel)
         }
         val peakHourText = state.insights?.peakHour?.let { h ->
             String.format(Locale.US, "%02d:00–%02d:59", h, h)
@@ -133,23 +144,24 @@ object WrappedImageRenderer {
             periodTitle = periodTitle,
             periodRangeText = periodRangeText,
             filterSummary = filterParts.joinToString(" ・ "),
-            totalHoursText = String.format(Locale.US, "%.1f h", summary.totalHours),
+            totalHoursText = listeningDurationLabel(summary.totalMsPlayed),
             totalPlaysText = String.format(Locale.US, "%,d 回", summary.totalPlays),
             uniqueArtistsText = String.format(Locale.US, "%,d 組", summary.uniqueCreators),
             uniqueTracksText = String.format(Locale.US, "%,d 曲", summary.uniqueTitles),
-            peakHourText = peakHourText,
-            peakWeekdayText = peakWeekdayText,
-            topDeviceText = topDeviceText,
-            topArtists = state.topArtists.take(5).map { item ->
+            peakHourText = peakHourText.takeUnless { aggregatesOnly },
+            peakWeekdayText = peakWeekdayText.takeUnless { aggregatesOnly },
+            topDeviceText = topDeviceText.takeUnless { aggregatesOnly },
+            aggregatesOnly = aggregatesOnly,
+            topArtists = (if (aggregatesOnly) emptyList() else state.topArtists.take(5)).map { item ->
                 WrappedRankEntry(
                     title = item.title,
-                    metricText = String.format(Locale.US, "%.1fh / %d回", item.totalHours, item.playCount)
+                    metricText = String.format(Locale.US, "%s / %d回", listeningDurationLabel(item.totalMsPlayed), item.playCount)
                 )
             },
-            topTracks = state.topTracks.take(5).map { item ->
+            topTracks = (if (aggregatesOnly) emptyList() else state.topTracks.take(5)).map { item ->
                 WrappedRankEntry(
                     title = item.title,
-                    metricText = String.format(Locale.US, "%.1fh / %d回", item.totalHours, item.playCount)
+                    metricText = String.format(Locale.US, "%s / %d回", listeningDurationLabel(item.totalMsPlayed), item.playCount)
                 )
             }
         )
@@ -167,9 +179,9 @@ object WrappedImageRenderer {
                 IMAGE_WIDTH.toFloat(),
                 IMAGE_HEIGHT.toFloat(),
                 intArrayOf(
-                    Color.parseColor("#0B1318"),
-                    Color.parseColor("#102420"),
-                    Color.parseColor("#0D1821")
+                    Color.parseColor("#101D21"),
+                    Color.parseColor("#113E3C"),
+                    Color.parseColor("#203238")
                 ),
                 floatArrayOf(0f, 0.55f, 1f),
                 Shader.TileMode.CLAMP
@@ -179,7 +191,7 @@ object WrappedImageRenderer {
 
         // Subtle accent glow circles
         val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(38, 29, 185, 84)
+            color = Color.argb(35, 134, 213, 195)
         }
         canvas.drawCircle(940f, 160f, 260f, glowPaint)
         canvas.drawCircle(140f, 1180f, 220f, glowPaint)
@@ -188,7 +200,7 @@ object WrappedImageRenderer {
         val pad = PAGE_PADDING
         val fullContentWidth = IMAGE_WIDTH - pad * 2f
         val brandPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#1ED760")
+            color = Color.parseColor("#FFE48C")
             textSize = 34f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         }
@@ -202,7 +214,7 @@ object WrappedImageRenderer {
         canvas.drawText(fitTextToWidth(data.periodTitle, periodPaint, fullContentWidth), pad, 174f, periodPaint)
 
         val subtitlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#A5C0B5")
+            color = Color.parseColor("#C0CDD0")
             textSize = 24f
         }
         val rangeLine = data.periodRangeText?.takeIf { it.isNotBlank() }
@@ -220,10 +232,10 @@ object WrappedImageRenderer {
         val cardStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = 2f
-            color = Color.argb(70, 30, 215, 96)
+            color = Color.argb(92, 134, 213, 195)
         }
         val metricLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#9DB6AC")
+            color = Color.parseColor("#B7CFD3")
             textSize = 24f
         }
         val metricValuePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -265,17 +277,19 @@ object WrappedImageRenderer {
         val stripRect = RectF(pad, stripTop, IMAGE_WIDTH - pad, stripTop + 88f)
         canvas.drawRoundRect(stripRect, 24f, 24f, cardPaint)
         val highlightParts = buildList {
-            data.peakHourText?.let { add("ピーク時間帯: $it") }
-            data.peakWeekdayText?.let { add("最多曜日: $it") }
-            data.topDeviceText?.let { add("主力端末: $it") }
+            if (!data.aggregatesOnly) {
+                data.peakHourText?.let { add("ピーク時間帯: $it") }
+                data.peakWeekdayText?.let { add("最多曜日: $it") }
+                data.topDeviceText?.let { add("主力端末: $it") }
+            }
         }
         val stripText = if (highlightParts.isEmpty()) {
-            "ローカル再生履歴サマリー"
+            if (data.aggregatesOnly) "集計だけを表示" else "ローカル再生履歴サマリー"
         } else {
             highlightParts.joinToString("  •  ")
         }
         val stripPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#D8F5E3")
+            color = Color.parseColor("#F6F3E8")
             textSize = 24f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         }
@@ -289,26 +303,40 @@ object WrappedImageRenderer {
         // 5. Top 5 Artists & Top 5 Tracks side-by-side cards
         val rankTop = stripTop + 88f + 26f
         val rankHeight = 524f
-        drawRankingColumn(
-            canvas = canvas,
-            rect = RectF(pad, rankTop, pad + colWidth, rankTop + rankHeight),
-            title = "TOP 5 ARTISTS",
-            entries = data.topArtists,
-            cardPaint = cardPaint,
-            strokePaint = cardStroke
-        )
-        drawRankingColumn(
-            canvas = canvas,
-            rect = RectF(pad + colWidth + gap, rankTop, IMAGE_WIDTH - pad, rankTop + rankHeight),
-            title = "TOP 5 TRACKS",
-            entries = data.topTracks,
-            cardPaint = cardPaint,
-            strokePaint = cardStroke
-        )
+        if (data.aggregatesOnly) {
+            val rect = RectF(pad, rankTop, IMAGE_WIDTH - pad, rankTop + rankHeight)
+            canvas.drawRoundRect(rect, 28f, 28f, cardPaint)
+            canvas.drawRoundRect(rect, 28f, 28f, cardStroke)
+            canvas.drawText(
+                fitTextToWidth("私の聴取記録", metricValuePaint, fullContentWidth - 64f),
+                pad + 32f, rankTop + 98f, metricValuePaint
+            )
+            canvas.drawText(
+                fitTextToWidth("曲名・歌手名・ピーク時間・端末名は非表示", metricLabelPaint, fullContentWidth - 64f),
+                pad + 32f, rankTop + 158f, metricLabelPaint
+            )
+        } else {
+            drawRankingColumn(
+                canvas = canvas,
+                rect = RectF(pad, rankTop, pad + colWidth, rankTop + rankHeight),
+                title = "TOP 5 ARTISTS",
+                entries = data.topArtists,
+                cardPaint = cardPaint,
+                strokePaint = cardStroke
+            )
+            drawRankingColumn(
+                canvas = canvas,
+                rect = RectF(pad + colWidth + gap, rankTop, IMAGE_WIDTH - pad, rankTop + rankHeight),
+                title = "TOP 5 TRACKS",
+                entries = data.topTracks,
+                cardPaint = cardPaint,
+                strokePaint = cardStroke
+            )
+        }
 
         // 6. Privacy-safe footer
         val footerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#7D998E")
+            color = Color.parseColor("#A9BBC0")
             textSize = 21f
         }
         canvas.drawText(
@@ -416,7 +444,7 @@ object WrappedImageRenderer {
         canvas.drawRoundRect(rect, 28f, 28f, strokePaint)
 
         val headerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#1ED760")
+            color = Color.parseColor("#FFE48C")
             textSize = 26f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         }
@@ -429,7 +457,7 @@ object WrappedImageRenderer {
 
         if (entries.isEmpty()) {
             val emptyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.parseColor("#8CA69C")
+                color = Color.parseColor("#A9BBC0")
                 textSize = 24f
             }
             canvas.drawText("データがありません", rect.left + 26f, rect.top + 112f, emptyPaint)
@@ -437,7 +465,7 @@ object WrappedImageRenderer {
         }
 
         val numPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#1ED760")
+            color = Color.parseColor("#FFE48C")
             textSize = 28f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         }
@@ -471,7 +499,7 @@ object WrappedImageRenderer {
     }
 
     internal fun createRankingMetricPaint(): Paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#A5C0B5")
+        color = Color.parseColor("#C0CDD0")
         textSize = 21f
     }
 
